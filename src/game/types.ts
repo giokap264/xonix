@@ -1,0 +1,75 @@
+/** Playfield cell. Numeric values keep grid storage compact and comparable. */
+export enum Cell {
+  Empty = 0,
+  Captured = 1,
+  Trail = 2,
+}
+
+export type Direction = 'up' | 'down' | 'left' | 'right';
+
+/** One sampled control frame. Pause and reset are edge-triggered. */
+export interface InputSnapshot {
+  direction: Direction | null;
+  togglePause: boolean;
+  reset: boolean;
+}
+
+/** Logical grid is 8× the original 40×24 field so a one-cell trail stays thin. */
+export const GRID_COLUMNS = 320*4;
+export const GRID_ROWS = 192*4;
+/** Initial captured frame thickness, in cells. */
+export const BORDER_THICKNESS = 10;
+export const STARTING_LIVES = 3;
+
+/** Original 10 cells/s, scaled by the same 8× factor as the grid. */
+export const PLAYER_CELLS_PER_SECOND = 80*4;
+/** Percent slower while the next cell is Empty. 10 means 10% slower. */
+export const EMPTY_SPEED_REDUCTION_PERCENT = 20;
+/** Original enemy velocity, scaled by the same 8× factor as the grid. */
+export const ENEMY_SPEED_X = 44*4;
+export const ENEMY_SPEED_Y = -30.4*4;
+
+/**
+ * Half-width of the player diamond, in cells.
+ * The diamond is wider than the one-cell trail so the player stays readable.
+ */
+export const PLAYER_VISUAL_RADIUS = 2;
+/**
+ * Enemy draw and collision radius, in cells.
+ * The diameter matches the player diamond width.
+ */
+export const ENEMY_RADIUS = 2;
+
+/** Player occupies one discrete cell. Drawing may interpolate between cells. */
+export interface PlayerState {
+  x: number;
+  y: number;
+  direction: Direction | null;
+  /** Fractional progress toward the next one-cell step, in cells. */
+  moveProgress: number;
+}
+
+/**
+ * Enemy position is continuous, in cell units (not pixels).
+ * The origin is the top-left corner of the grid.
+ */
+export interface EnemyState {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+}
+
+export interface GameState {
+  grid: Cell[][];
+  player: PlayerState;
+  enemy: EnemyState;
+  paused: boolean;
+  lives: number;
+  /**
+   * Interior captured percentage from 0 to 100.
+   * The initial outer border, whose thickness is `BORDER_THICKNESS`, is excluded from both the numerator and the denominator.
+   */
+  capturedPercent: number;
+  gameOver: boolean;
+}
