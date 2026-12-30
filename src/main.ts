@@ -46,6 +46,9 @@ function startGame(backgroundUrl: string): void {
   const directionStack: Direction[] = [];
   let pauseQueued = false;
   let resetQueued = false;
+  let settingsQueued = false;
+  let emptyEnemyDelta = 0;
+  let capturedEnemyDelta = 0;
 
   window.addEventListener('keydown', onKeyDown);
   window.addEventListener('keyup', onKeyUp);
@@ -86,9 +89,15 @@ function startGame(backgroundUrl: string): void {
       direction: directionStack[directionStack.length - 1] ?? null,
       togglePause: pauseQueued,
       reset: resetQueued,
+      toggleSettings: settingsQueued,
+      emptyEnemyDelta,
+      capturedEnemyDelta,
     };
     pauseQueued = false;
     resetQueued = false;
+    settingsQueued = false;
+    emptyEnemyDelta = 0;
+    capturedEnemyDelta = 0;
     return snapshot;
   }
 
@@ -103,6 +112,31 @@ function startGame(backgroundUrl: string): void {
     if (event.code === 'KeyP') pauseQueued = true;
     if (event.code === 'KeyR') resetQueued = true;
     if (event.code === 'KeyB') openBackgroundGallery();
+    if (event.code === 'KeyS' || (event.code === 'Escape' && state.settingsOpen)) {
+      event.preventDefault();
+      settingsQueued = true;
+    }
+    const enemyStep = enemyCountStep(event.code);
+    if (enemyStep !== 0) {
+      event.preventDefault();
+      if (event.shiftKey) capturedEnemyDelta += enemyStep;
+      else emptyEnemyDelta += enemyStep;
+    }
+  }
+
+  function enemyCountStep(code: string): number {
+    switch (code) {
+      case 'Equal':
+      case 'NumpadAdd':
+      case 'BracketRight':
+        return 1;
+      case 'Minus':
+      case 'NumpadSubtract':
+      case 'Slash':
+        return -1;
+      default:
+        return 0;
+    }
   }
 
   function openBackgroundGallery(): void {
@@ -122,7 +156,6 @@ function startGame(backgroundUrl: string): void {
       case 'KeyW':
         return 'up';
       case 'ArrowDown':
-      case 'KeyS':
         return 'down';
       case 'ArrowLeft':
       case 'KeyA':
@@ -157,5 +190,8 @@ function startGame(backgroundUrl: string): void {
     directionCounts.right = 0;
     pauseQueued = false;
     resetQueued = false;
+    settingsQueued = false;
+    emptyEnemyDelta = 0;
+    capturedEnemyDelta = 0;
   }
 }

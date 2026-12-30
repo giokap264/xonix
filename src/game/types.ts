@@ -7,11 +7,16 @@ export enum Cell {
 
 export type Direction = 'up' | 'down' | 'left' | 'right';
 
-/** One sampled control frame. Pause and reset are edge-triggered. */
+/** One sampled control frame. Pause, reset, settings, and enemy-count changes are edge-triggered. */
 export interface InputSnapshot {
   direction: Direction | null;
   togglePause: boolean;
   reset: boolean;
+  toggleSettings: boolean;
+  /** Positive adds Empty-area enemies, negative removes them. */
+  emptyEnemyDelta: number;
+  /** Positive adds Captured-area enemies, negative removes them. */
+  capturedEnemyDelta: number;
 }
 
 /** Logical grid is 8× the original 40×24 field so a one-cell trail stays thin. */
@@ -28,8 +33,10 @@ export const EMPTY_SPEED_REDUCTION_PERCENT = 20;
 /** Original enemy velocity, scaled by the same 8× factor as the grid. */
 export const ENEMY_SPEED_X = 44*4;
 export const ENEMY_SPEED_Y = -30.4*4;
-/** Number of enemies. Every enemy shares this velocity; only the start point changes. */
+/** Number of enemies that bounce inside Empty space. */
 export const ENEMY_COUNT = 2;
+/** Number of enemies that bounce inside Captured territory, including the initial border. */
+export const CAPTURED_ENEMY_COUNT = 2;
 
 /**
  * Half-width of the player diamond, in cells.
@@ -56,6 +63,9 @@ export interface PlayerState {
   prevMoveProgress: number;
 }
 
+/** Empty-area enemies stay in open cells. Captured-area enemies stay on claimed cells. */
+export type EnemyKind = 'empty' | 'captured';
+
 /**
  * Enemy position is continuous, in cell units (not pixels).
  * The origin is the top-left corner of the grid.
@@ -65,6 +75,7 @@ export interface EnemyState {
   y: number;
   vx: number;
   vy: number;
+  kind: EnemyKind;
   /** Position at the start of the latest simulation tick, used to interpolate drawing. */
   prevX: number;
   prevY: number;
@@ -83,6 +94,9 @@ export interface GameState {
   player: PlayerState;
   enemies: EnemyState[];
   paused: boolean;
+  /** Pause state to restore when the settings panel closes. */
+  pausedBeforeSettings: boolean;
+  settingsOpen: boolean;
   lives: number;
   /**
    * Interior captured percentage from 0 to 100.

@@ -2,13 +2,14 @@ import type { Direction, GameState } from './types';
 import { Cell, ENEMY_RADIUS, PLAYER_VISUAL_RADIUS } from './types';
 import type { Translator } from '../i18n';
 
-const HUD_HEIGHT = 72;
+const HUD_HEIGHT = 90;
 const FIELD_PADDING = 12;
 
 const COLOR_PAGE = '#0e1219';
 const COLOR_TRAIL = '#e6b325';
 const COLOR_PLAYER = '#f4f7fb';
 const COLOR_ENEMY = '#ff4d6d';
+const COLOR_CAPTURED_ENEMY = '#39ff14';
 const COLOR_HUD = '#d7e0f2';
 const COLOR_HUD_MUTED = '#93a0b8';
 const COLOR_TERRITORY_EDGE = '#ffffff';
@@ -55,7 +56,8 @@ export function createRenderer(canvas: HTMLCanvasElement, backgroundUrl: string)
       const layout = fieldLayout(state, width, height);
       if (!layout) return;
       drawField(context, state, layout, alpha);
-      if (state.gameOver) drawStatusOverlay(context, t('hud.statusGameOver'), layout);
+      if (state.settingsOpen) drawSettingsPanel(context, t, state, layout);
+      else if (state.gameOver) drawStatusOverlay(context, t('hud.statusGameOver'), layout);
       else if (state.paused) drawStatusOverlay(context, t('hud.statusPaused'), layout);
     },
   };
@@ -108,7 +110,8 @@ function drawHud(
 
   const columnWidth = Math.max(0, (width - 48) / 2);
   context.fillStyle = COLOR_HUD_MUTED;
-  fillFittingText(context, t('hud.controls'), 16, 34, columnWidth, 14, 'left');
+  fillFittingText(context, t('hud.controls'), 16, 34, Math.max(0, width - 32), 14, 'left');
+  fillFittingText(context, t('hud.enemyControls'), 16, 52, Math.max(0, width - 32), 14, 'left');
 
   context.textAlign = 'right';
   context.fillStyle = COLOR_HUD;
@@ -162,10 +165,10 @@ function drawField(context: CanvasRenderingContext2D, state: GameState, layout: 
     playerRadius,
   );
 
-  context.fillStyle = COLOR_ENEMY;
   for (const enemy of state.enemies) {
     const x = enemy.prevX + (enemy.x - enemy.prevX) * blend;
     const y = enemy.prevY + (enemy.y - enemy.prevY) * blend;
+    context.fillStyle = enemy.kind === 'captured' ? COLOR_CAPTURED_ENEMY : COLOR_ENEMY;
     context.beginPath();
     context.arc(
       originX + x * cellSize,
@@ -316,6 +319,139 @@ function drawDiamond(context: CanvasRenderingContext2D, cx: number, cy: number, 
   context.lineTo(cx - radius, cy);
   context.closePath();
   context.fill();
+}
+
+function drawSettingsPanel(
+  context: CanvasRenderingContext2D,
+  t: Translator,
+  state: GameState,
+  layout: FieldLayout,
+): void {
+  context.fillStyle = 'rgba(8, 10, 16, 0.62)';
+  context.fillRect(layout.originX, layout.originY, layout.fieldWidth, layout.fieldHeight);
+
+  const panelWidth = Math.min(420, layout.fieldWidth - 32);
+  const panelHeight = Math.min(460, layout.fieldHeight - 24);
+  const panelX = layout.originX + (layout.fieldWidth - panelWidth) / 2;
+  const panelY = layout.originY + (layout.fieldHeight - panelHeight) / 2;
+
+  context.fillStyle = '#151b27';
+  context.strokeStyle = '#2a3548';
+  context.lineWidth = 2;
+  roundRect(context, panelX, panelY, panelWidth, panelHeight, 12);
+  context.fill();
+  context.stroke();
+
+  context.fillStyle = COLOR_HUD;
+  context.textAlign = 'center';
+  context.textBaseline = 'top';
+  fillFittingText(context, t('settings.title'), panelX + panelWidth / 2, panelY + 16, panelWidth - 32, 22, 'center');
+
+  context.fillStyle = COLOR_HUD_MUTED;
+  fillFittingText(context, t('settings.emptyHelp'), panelX + panelWidth / 2, panelY + 48, panelWidth - 32, 14, 'center');
+  fillFittingText(context, t('settings.capturedHelp'), panelX + panelWidth / 2, panelY + 68, panelWidth - 32, 14, 'center');
+
+  const emptyCount = state.enemies.filter((enemy) => enemy.kind === 'empty').length;
+  const capturedCount = state.enemies.filter((enemy) => enemy.kind === 'captured').length;
+  const cardWidth = panelWidth - 40;
+  const cardHeight = 78;
+  const cardX = panelX + 20;
+  drawEnemySettingCard(
+    context,
+    t('settings.emptyEnemies'),
+    emptyCount,
+    COLOR_ENEMY,
+    cardX,
+    panelY + 100,
+    cardWidth,
+    cardHeight,
+  );
+  drawEnemySettingCard(
+    context,
+    t('settings.capturedEnemies'),
+    capturedCount,
+    COLOR_CAPTURED_ENEMY,
+    cardX,
+    panelY + 190,
+    cardWidth,
+    cardHeight,
+  );
+
+  const heroSize = 110;
+  const heroX = panelX + (panelWidth - heroSize) / 2;
+  const heroY = panelY + 286;
+  context.fillStyle = '#101722';
+  context.strokeStyle = '#2a3548';
+  context.lineWidth = 2;
+  roundRect(context, heroX, heroY, heroSize, heroSize, 10);
+  context.fill();
+  context.stroke();
+  context.fillStyle = COLOR_HUD;
+  fillFittingText(context, t('settings.hero'), heroX + heroSize / 2, heroY + 10, heroSize - 16, 14, 'center');
+  drawDiamond(context, heroX + heroSize / 2, heroY + 68, 18);
+
+  context.fillStyle = COLOR_HUD_MUTED;
+  fillFittingText(
+    context,
+    t('settings.closeHint'),
+    panelX + panelWidth / 2,
+    panelY + panelHeight - 28,
+    panelWidth - 32,
+    13,
+    'center',
+  );
+}
+
+function drawEnemySettingCard(
+  context: CanvasRenderingContext2D,
+  title: string,
+  count: number,
+  color: string,
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+): void {
+  context.fillStyle = '#101722';
+  context.strokeStyle = '#2a3548';
+  context.lineWidth = 2;
+  roundRect(context, x, y, width, height, 10);
+  context.fill();
+  context.stroke();
+
+  context.fillStyle = COLOR_HUD;
+  context.textAlign = 'left';
+  context.textBaseline = 'top';
+  fillFittingText(context, title, x + 16, y + 12, width - 32, 15, 'left');
+
+  context.fillStyle = color;
+  context.beginPath();
+  context.arc(x + 36, y + 50, 14, 0, Math.PI * 2);
+  context.fill();
+
+  context.fillStyle = COLOR_HUD;
+  context.font = '600 28px system-ui, sans-serif';
+  context.textAlign = 'left';
+  context.textBaseline = 'middle';
+  context.fillText(String(count), x + 64, y + 50);
+}
+
+function roundRect(
+  context: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  radius: number,
+): void {
+  const safeRadius = Math.min(radius, width / 2, height / 2);
+  context.beginPath();
+  context.moveTo(x + safeRadius, y);
+  context.arcTo(x + width, y, x + width, y + height, safeRadius);
+  context.arcTo(x + width, y + height, x, y + height, safeRadius);
+  context.arcTo(x, y + height, x, y, safeRadius);
+  context.arcTo(x, y, x + width, y, safeRadius);
+  context.closePath();
 }
 
 function drawStatusOverlay(context: CanvasRenderingContext2D, label: string, layout: FieldLayout): void {

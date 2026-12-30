@@ -16,7 +16,17 @@ const it: Messages = {
     statusGameOver: 'Fine partita',
     captured: 'Catturato {percent}%',
     lives: 'Vite {count}',
-    controls: 'Muovi: frecce / WASD    Pausa: P    Reset: R    Sfondi: B',
+    controls: 'Muovi: frecce / WASD    Pausa: P    Reset: R    Sfondi: B    Impostazioni: S',
+    enemyControls: 'Nemici vuoti: +/-    Nemici catturati: Shift +/-',
+  },
+  settings: {
+    title: 'Impostazioni',
+    closeHint: 'Premi S o Esc per chiudere. Il gioco resta in pausa mentre questo pannello è aperto.',
+    emptyEnemies: 'Nemici vuoti',
+    capturedEnemies: 'Nemici catturati',
+    hero: 'Eroe',
+    emptyHelp: 'Usa +/- per aggiungere o togliere i nemici vuoti.',
+    capturedHelp: 'Tieni premuto Shift e usa +/- per aggiungere o togliere i nemici catturati.',
   },
 };
 

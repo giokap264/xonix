@@ -14,6 +14,7 @@ import {
 import {
   BORDER_THICKNESS,
   Cell,
+  CAPTURED_ENEMY_COUNT,
   EMPTY_SPEED_REDUCTION_PERCENT,
   ENEMY_COUNT,
   ENEMY_RADIUS,
@@ -25,6 +26,7 @@ import {
   PLAYER_VISUAL_RADIUS,
   STARTING_LIVES,
   type Direction,
+  type EnemyKind,
   type GameState,
   type InputSnapshot,
 } from './types';
@@ -55,6 +57,8 @@ export function createGameState(): GameState {
     dirtyCells: [],
     trailCount: 0,
     paused: false,
+    pausedBeforeSettings: false,
+    settingsOpen: false,
     lives: STARTING_LIVES,
     capturedPercent: interiorCapturedPercent(grid),
     gameOver: false,
@@ -73,9 +77,22 @@ export function resetGame(state: GameState): void {
   state.player = fresh.player;
   state.enemies = fresh.enemies;
   state.paused = false;
+  state.pausedBeforeSettings = false;
+  state.settingsOpen = false;
   state.lives = fresh.lives;
   state.capturedPercent = fresh.capturedPercent;
   state.gameOver = false;
+}
+
+function toggleSettings(state: GameState): void {
+  if (state.settingsOpen) {
+    state.settingsOpen = false;
+    state.paused = state.pausedBeforeSettings;
+    return;
+  }
+  state.pausedBeforeSettings = state.paused;
+  state.settingsOpen = true;
+  state.paused = true;
 }
 
 /**
@@ -126,7 +143,12 @@ export function startGameLoop(options: {
 
     const input = sampleInput();
     if (input.reset) resetGame(state);
-    else if (input.togglePause) state.paused = !state.paused;
+    else if (input.toggleSettings) toggleSettings(state);
+    else if (input.togglePause && !state.settingsOpen) state.paused = !state.paused;
+    if (!state.gameOver) {
+      adjustEnemyCount(state, 'empty', input.emptyEnemyDelta);
+      adjustEnemyCount(state, 'captured', input.capturedEnemyDelta);
+    }
 
     let substeps = 0;
     while (accumulator >= FIXED_STEP_SECONDS && substeps < MAX_SUBSTEPS) {
@@ -169,28 +191,130 @@ function createPlayer(): GameState['player'] {
 }
 
 function createEnemies(): GameState['enemies'] {
-  const count = Math.max(1, Math.floor(ENEMY_COUNT));
   const enemies: GameState['enemies'] = [];
+  const emptyCount = Math.max(1, Math.floor(ENEMY_COUNT));
   const margin = BORDER_THICKNESS + ENEMY_RADIUS + 2;
   const left = margin;
   const right = GRID_COLUMNS - margin;
   const top = margin;
   const bottom = GRID_ROWS - margin;
 
-  for (let index = 0; index < count; index += 1) {
-    const slot = count === 1 ? 0.5 : index / (count - 1);
+  for (let index = 0; index < emptyCount; index += 1) {
+    const slot = emptyCount === 1 ? 0.5 : index / (emptyCount - 1);
     const x = left + (right - left) * slot;
     const y = top + (bottom - top) * (index % 2 === 0 ? 0.35 : 0.65);
-    enemies.push({
-      x,
-      y,
-      vx: ENEMY_SPEED_X,
-      vy: ENEMY_SPEED_Y,
-      prevX: x,
-      prevY: y,
-    });
+    enemies.push(createEnemy(x, y, ENEMY_SPEED_X, ENEMY_SPEED_Y, 'empty'));
+  }
+
+  const capturedCount = Math.max(0, Math.floor(CAPTURED_ENEMY_COUNT));
+  const inset = ENEMY_RADIUS + 1;
+  const capturedLeft = inset;
+  const capturedRight = GRID_COLUMNS - inset;
+  const capturedY = inset;
+  for (let index = 0; index < capturedCount; index += 1) {
+    const slot = capturedCount === 1 ? 0.5 : index / (capturedCount - 1);
+    const x = capturedLeft + (capturedRight - capturedLeft) * slot;
+    const vx = index % 2 === 0 ? ENEMY_SPEED_X : -ENEMY_SPEED_X;
+    const vy = index % 2 === 0 ? -ENEMY_SPEED_Y : ENEMY_SPEED_Y;
+    enemies.push(createEnemy(x, capturedY, vx, vy, 'captured'));
   }
   return enemies;
+}
+
+function adjustEnemyCount(state: GameState, kind: EnemyKind, delta: number): void {
+  if (!Number.isFinite(delta) || delta === 0) return;
+  const steps = Math.trunc(delta);
+  if (steps > 0) {
+    for (let index = 0; index < steps; index += 1) addEnemy(state, kind);
+    return;
+  }
+  for (let index = 0; index < -steps; index += 1) removeEnemy(state, kind);
+}
+
+function addEnemy(state: GameState, kind: EnemyKind): void {
+  const spawn = findEnemySpawn(state, kind);
+  if (!spawn) return;
+  const count = state.enemies.filter((enemy) => enemy.kind === kind).length;
+  const vx = count % 2 === 0 ? ENEMY_SPEED_X : -ENEMY_SPEED_X;
+  const vy = count % 2 === 0 ? ENEMY_SPEED_Y : -ENEMY_SPEED_Y;
+  state.enemies.push(createEnemy(spawn.x, spawn.y, vx, vy, kind));
+}
+
+function removeEnemy(state: GameState, kind: EnemyKind): void {
+  for (let index = state.enemies.length - 1; index >= 0; index -= 1) {
+    if (state.enemies[index]?.kind === kind) {
+      state.enemies.splice(index, 1);
+      return;
+    }
+  }
+}
+
+function findEnemySpawn(state: GameState, kind: EnemyKind): { x: number; y: number } | null {
+  const columns = state.grid[0]?.length ?? 0;
+  const rows = state.grid.length;
+  if (columns === 0 || rows === 0) return null;
+
+  const count = state.enemies.filter((enemy) => enemy.kind === kind).length;
+  for (let attempt = 0; attempt < 48; attempt += 1) {
+    const point = kind === 'captured'
+      ? capturedSpawnCandidate(columns, rows, count + attempt)
+      : emptySpawnCandidate(columns, rows, count + attempt);
+    if (circleBlocked(state.grid, point.x, point.y, ENEMY_RADIUS, kind)) continue;
+    if (spawnHitsPlayer(state, point.x, point.y)) continue;
+    return point;
+  }
+  return null;
+}
+
+function emptySpawnCandidate(columns: number, rows: number, index: number): { x: number; y: number } {
+  const margin = BORDER_THICKNESS + ENEMY_RADIUS + 2;
+  const width = Math.max(1, columns - margin * 2);
+  const height = Math.max(1, rows - margin * 2);
+  return {
+    x: margin + ((index * 97) % width) + 0.5,
+    y: margin + ((index * 53) % height) + 0.5,
+  };
+}
+
+function capturedSpawnCandidate(columns: number, rows: number, index: number): { x: number; y: number } {
+  const inset = ENEMY_RADIUS + 1;
+  const horizontal = Math.max(1, columns - inset * 2);
+  const vertical = Math.max(1, rows - inset * 2);
+  switch (index % 4) {
+    case 1:
+      return { x: inset + ((index * 67) % horizontal) + 0.5, y: rows - inset };
+    case 2:
+      return { x: inset, y: inset + ((index * 67) % vertical) + 0.5 };
+    case 3:
+      return { x: columns - inset, y: inset + ((index * 67) % vertical) + 0.5 };
+    default:
+      return { x: inset + ((index * 67) % horizontal) + 0.5, y: inset };
+  }
+}
+
+function spawnHitsPlayer(state: GameState, x: number, y: number): boolean {
+  const reach = ENEMY_RADIUS + PLAYER_VISUAL_RADIUS;
+  const dx = x - (state.player.x + 0.5);
+  const dy = y - (state.player.y + 0.5);
+  return dx * dx + dy * dy <= reach * reach;
+}
+
+function createEnemy(
+  x: number,
+  y: number,
+  vx: number,
+  vy: number,
+  kind: EnemyKind,
+): GameState['enemies'][number] {
+  return {
+    x,
+    y,
+    vx,
+    vy,
+    kind,
+    prevX: x,
+    prevY: y,
+  };
 }
 
 function markTrailCell(state: GameState, x: number, y: number): void {
@@ -313,7 +437,9 @@ function movePlayer(state: GameState, direction: Direction): boolean {
 
 function closeTrail(state: GameState): void {
   convertTrailToCaptured(state.grid);
-  const seeds = state.enemies.flatMap((enemy) => seedCellsForEnemy(state.grid, enemy.x, enemy.y));
+  const seeds = state.enemies
+    .filter((enemy) => enemy.kind === 'empty')
+    .flatMap((enemy) => seedCellsForEnemy(state.grid, enemy.x, enemy.y));
   captureFromSeeds(state.grid, seeds);
   state.capturedPercent = interiorCapturedPercent(state.grid);
   state.trailCount = 0;
@@ -398,14 +524,14 @@ function advanceEnemy(grid: Cell[][], enemy: GameState['enemies'][number], dt: n
 
   for (let step = 0; step < steps; step += 1) {
     const nextX = enemy.x + enemy.vx * slice;
-    if (circleHitsCaptured(grid, nextX, enemy.y, ENEMY_RADIUS)) {
+    if (circleBlocked(grid, nextX, enemy.y, ENEMY_RADIUS, enemy.kind)) {
       enemy.vx = -enemy.vx;
     } else {
       enemy.x = nextX;
     }
 
     const nextY = enemy.y + enemy.vy * slice;
-    if (circleHitsCaptured(grid, enemy.x, nextY, ENEMY_RADIUS)) {
+    if (circleBlocked(grid, enemy.x, nextY, ENEMY_RADIUS, enemy.kind)) {
       enemy.vy = -enemy.vy;
     } else {
       enemy.y = nextY;
@@ -417,6 +543,18 @@ function advanceEnemy(grid: Cell[][], enemy: GameState['enemies'][number], dt: n
 function stepsForDistance(distance: number, maxDistancePerStep: number): number {
   if (!(distance > 0) || !(maxDistancePerStep > 0)) return 1;
   return Math.max(1, Math.ceil(distance / maxDistancePerStep));
+}
+
+function circleBlocked(
+  grid: Cell[][],
+  x: number,
+  y: number,
+  radius: number,
+  kind: EnemyKind,
+): boolean {
+  return kind === 'captured'
+    ? circleLeavesCaptured(grid, x, y, radius)
+    : circleHitsCaptured(grid, x, y, radius);
 }
 
 function circleHitsCaptured(grid: Cell[][], x: number, y: number, radius: number): boolean {
@@ -432,6 +570,26 @@ function circleHitsCaptured(grid: Cell[][], x: number, y: number, radius: number
     for (let cellX = minX; cellX <= maxX; cellX += 1) {
       if (!inBounds(columns, rows, cellX, cellY)) return true;
       if (getCell(grid, cellX, cellY) !== Cell.Captured) continue;
+      if (circleOverlapsCell(x, y, radius, cellX, cellY)) return true;
+    }
+  }
+  return false;
+}
+
+/** Captured-area enemies bounce off Empty cells, Trail cells, and the outer edge. */
+function circleLeavesCaptured(grid: Cell[][], x: number, y: number, radius: number): boolean {
+  const rows = grid.length;
+  const columns = grid[0]?.length ?? 0;
+  if (x - radius < 0 || y - radius < 0 || x + radius > columns || y + radius > rows) return true;
+
+  const minX = Math.floor(x - radius);
+  const maxX = Math.floor(x + radius);
+  const minY = Math.floor(y - radius);
+  const maxY = Math.floor(y + radius);
+  for (let cellY = minY; cellY <= maxY; cellY += 1) {
+    for (let cellX = minX; cellX <= maxX; cellX += 1) {
+      if (!inBounds(columns, rows, cellX, cellY)) return true;
+      if (getCell(grid, cellX, cellY) === Cell.Captured) continue;
       if (circleOverlapsCell(x, y, radius, cellX, cellY)) return true;
     }
   }

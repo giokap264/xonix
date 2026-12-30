@@ -15,5 +15,15 @@ export interface Messages {
     captured: string;
     lives: string;
     controls: string;
+    enemyControls: string;
+  };
+  settings: {
+    title: string;
+    closeHint: string;
+    emptyEnemies: string;
+    capturedEnemies: string;
+    hero: string;
+    emptyHelp: string;
+    capturedHelp: string;
   };
 }
