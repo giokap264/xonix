@@ -6,6 +6,8 @@ export interface Messages {
     title: string;
     hint: string;
     preview: string;
+    adventure: string;
+    adventureHint: string;
   };
   hud: {
     title: string;
@@ -17,7 +19,21 @@ export interface Messages {
     controls: string;
     enemyControls: string;
   };
-  settings: {
+  adventure: {
+    controls: string;
+    level: string;
+    captured: string;
+    statusLevelComplete: string;
+    statusVictory: string;
+    levelComplete: string;
+    nextLevel: string;
+    victory: string;
+    victoryHint: string;
+    gameOverHint: string;
+    goal: string;
+    fixedEnemies: string;
+  };
+  menuPanel: {
     title: string;
     closeHint: string;
     emptyEnemies: string;

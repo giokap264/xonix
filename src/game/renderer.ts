@@ -1,4 +1,5 @@
-import type { Direction, GameState } from './types';
+import { FIRST_LEVEL, LAST_LEVEL } from './levels';
+import type { BackgroundId, Direction, GameState } from './types';
 import { Cell, ENEMY_RADIUS, PLAYER_VISUAL_RADIUS } from './types';
 import type { Translator } from '../i18n';
 
@@ -14,18 +15,23 @@ const COLOR_HUD = '#d7e0f2';
 const COLOR_HUD_MUTED = '#93a0b8';
 const COLOR_TERRITORY_EDGE = '#ffffff';
 
+/** The diamond blinks between full and dimmed while the player is protected. */
+const SHIELD_BLINKS_PER_SECOND = 5;
+const SHIELD_DIM_ALPHA = 0.3;
+
 export interface Renderer {
   resize: (cssWidth: number, cssHeight: number, devicePixelRatio: number) => void;
   draw: (state: GameState, t: Translator, alpha?: number) => void;
 }
 
-export function createRenderer(canvas: HTMLCanvasElement, backgroundUrl: string): Renderer {
+/** `backgroundUrl` is the Classic picture. Adventure passes null and paints `state.backgroundId`. */
+export function createRenderer(canvas: HTMLCanvasElement, backgroundUrl: string | null): Renderer {
   const context = canvas.getContext('2d');
   if (!context) {
     throw new Error('Canvas 2D context is unavailable');
   }
 
-  loadBackground(backgroundUrl);
+  if (backgroundUrl !== null) loadBackground(backgroundUrl);
 
   let width = 0;
   let height = 0;
@@ -56,9 +62,21 @@ export function createRenderer(canvas: HTMLCanvasElement, backgroundUrl: string)
       const layout = fieldLayout(state, width, height);
       if (!layout) return;
       drawField(context, state, layout, alpha);
-      if (state.settingsOpen) drawSettingsPanel(context, t, state, layout);
-      else if (state.gameOver) drawStatusOverlay(context, t('hud.statusGameOver'), layout);
-      else if (state.paused) drawStatusOverlay(context, t('hud.statusPaused'), layout);
+      if (state.menuPanelOpen) drawMenuPanel(context, t, state, layout);
+      else if (state.gameOver) {
+        const detail = state.mode === 'adventure' ? t('adventure.gameOverHint', { level: FIRST_LEVEL }) : '';
+        drawStatusOverlay(context, t('hud.statusGameOver'), layout, detail);
+      } else if (state.victory) {
+        drawStatusOverlay(context, t('adventure.victory'), layout, t('adventure.victoryHint', { total: LAST_LEVEL }));
+      } else if (state.paused) drawStatusOverlay(context, t('hud.statusPaused'), layout);
+      else if (state.levelCompleteSeconds > 0) {
+        drawStatusOverlay(
+          context,
+          t('adventure.levelComplete', { level: state.currentLevel }),
+          layout,
+          t('adventure.nextLevel', { level: state.currentLevel + 1 }),
+        );
+      }
     },
   };
 }
@@ -108,24 +126,43 @@ function drawHud(
   context.font = '600 18px system-ui, sans-serif';
   context.fillText(t('hud.title'), 16, 10);
 
+  const adventure = state.mode === 'adventure';
+  const captured =
+    state.targetCapturePct === null
+      ? t('hud.captured', { percent: Math.round(state.capturedPercent) })
+      : t('adventure.captured', {
+          percent: formatPercent(state.capturedPercent),
+          target: formatPercent(state.targetCapturePct),
+        });
+  const metrics = `${captured}    ${t('hud.lives', { count: state.lives })}`;
   const columnWidth = Math.max(0, (width - 48) / 2);
   context.fillStyle = COLOR_HUD_MUTED;
-  fillFittingText(context, t('hud.controls'), 16, 34, Math.max(0, width - 32), 14, 'left');
-  fillFittingText(context, t('hud.enemyControls'), 16, 52, Math.max(0, width - 32), 14, 'left');
+  const metricsWidth = fillFittingText(context, metrics, width - 16, 34, columnWidth, 14, 'right');
+  const controlsWidth = Math.max(0, width - 48 - metricsWidth);
+  fillFittingText(context, t(adventure ? 'adventure.controls' : 'hud.controls'), 16, 34, controlsWidth, 14, 'left');
+  if (adventure) {
+    const level = t('adventure.level', { level: state.currentLevel, total: LAST_LEVEL });
+    fillFittingText(context, level, width - 16, 52, columnWidth, 14, 'right');
+  } else {
+    fillFittingText(context, t('hud.enemyControls'), 16, 52, Math.max(0, width - 32), 14, 'left');
+  }
 
   context.textAlign = 'right';
   context.fillStyle = COLOR_HUD;
   context.font = '600 16px system-ui, sans-serif';
   context.fillText(t(statusKey(state)), width - 16, 10);
+}
 
-  context.fillStyle = COLOR_HUD_MUTED;
-  const metrics = `${t('hud.captured', { percent: Math.round(state.capturedPercent) })}    ${t('hud.lives', { count: state.lives })}`;
-  fillFittingText(context, metrics, width - 16, 34, columnWidth, 14, 'right');
+/** One decimal, rounded down so the display never shows a target as reached too early. */
+function formatPercent(percent: number): string {
+  return (Math.floor(percent * 10 + 1e-9) / 10).toFixed(1);
 }
 
 function statusKey(state: GameState): string {
   if (state.gameOver) return 'hud.statusGameOver';
+  if (state.victory) return 'adventure.statusVictory';
   if (state.paused) return 'hud.statusPaused';
+  if (state.levelCompleteSeconds > 0) return 'adventure.statusLevelComplete';
   return 'hud.statusPlaying';
 }
 
@@ -136,7 +173,7 @@ let fieldWords: Uint32Array | null = null;
 let lastCells: Uint8Array | null = null;
 let paintedRevision = -1;
 let paintedOutlineRevision = -1;
-let paintedBackgroundReady = false;
+let paintedBackgroundVersion = -1;
 const trailCells: number[] = [];
 const outlineVertical: number[] = [];
 const outlineHorizontal: number[] = [];
@@ -158,12 +195,17 @@ function drawField(context: CanvasRenderingContext2D, state: GameState, layout: 
   const blend = Math.min(1, Math.max(0, alpha));
   const playerCenter = playerDrawCenter(state, blend);
   const playerRadius = Math.max(5, cellSize * PLAYER_VISUAL_RADIUS);
+  // Pausing freezes the blink, so the diamond stays solid then.
+  const dimmed =
+    !state.paused && Math.floor(state.playerShieldSeconds * SHIELD_BLINKS_PER_SECOND * 2) % 2 === 1;
+  context.globalAlpha = dimmed ? SHIELD_DIM_ALPHA : 1;
   drawDiamond(
     context,
     originX + playerCenter.x * cellSize,
     originY + playerCenter.y * cellSize,
     playerRadius,
   );
+  context.globalAlpha = 1;
 
   for (const enemy of state.enemies) {
     const x = enemy.prevX + (enemy.x - enemy.prevX) * blend;
@@ -321,7 +363,7 @@ function drawDiamond(context: CanvasRenderingContext2D, cx: number, cy: number, 
   context.fill();
 }
 
-function drawSettingsPanel(
+function drawMenuPanel(
   context: CanvasRenderingContext2D,
   t: Translator,
   state: GameState,
@@ -345,20 +387,28 @@ function drawSettingsPanel(
   context.fillStyle = COLOR_HUD;
   context.textAlign = 'center';
   context.textBaseline = 'top';
-  fillFittingText(context, t('settings.title'), panelX + panelWidth / 2, panelY + 16, panelWidth - 32, 22, 'center');
+  fillFittingText(context, t('menuPanel.title'), panelX + panelWidth / 2, panelY + 16, panelWidth - 32, 22, 'center');
 
   context.fillStyle = COLOR_HUD_MUTED;
-  fillFittingText(context, t('settings.emptyHelp'), panelX + panelWidth / 2, panelY + 48, panelWidth - 32, 14, 'center');
-  fillFittingText(context, t('settings.capturedHelp'), panelX + panelWidth / 2, panelY + 68, panelWidth - 32, 14, 'center');
+  const help =
+    state.targetCapturePct === null
+      ? [t('menuPanel.emptyHelp'), t('menuPanel.capturedHelp')]
+      : [
+          t('adventure.goal', { level: state.currentLevel, target: formatPercent(state.targetCapturePct) }),
+          t('adventure.fixedEnemies'),
+        ];
+  help.forEach((line, index) => {
+    fillFittingText(context, line, panelX + panelWidth / 2, panelY + 48 + index * 20, panelWidth - 32, 14, 'center');
+  });
 
   const emptyCount = state.enemies.filter((enemy) => enemy.kind === 'empty').length;
   const capturedCount = state.enemies.filter((enemy) => enemy.kind === 'captured').length;
   const cardWidth = panelWidth - 40;
   const cardHeight = 78;
   const cardX = panelX + 20;
-  drawEnemySettingCard(
+  drawEnemyCard(
     context,
-    t('settings.emptyEnemies'),
+    t('menuPanel.emptyEnemies'),
     emptyCount,
     COLOR_ENEMY,
     cardX,
@@ -366,9 +416,9 @@ function drawSettingsPanel(
     cardWidth,
     cardHeight,
   );
-  drawEnemySettingCard(
+  drawEnemyCard(
     context,
-    t('settings.capturedEnemies'),
+    t('menuPanel.capturedEnemies'),
     capturedCount,
     COLOR_CAPTURED_ENEMY,
     cardX,
@@ -387,13 +437,13 @@ function drawSettingsPanel(
   context.fill();
   context.stroke();
   context.fillStyle = COLOR_HUD;
-  fillFittingText(context, t('settings.hero'), heroX + heroSize / 2, heroY + 10, heroSize - 16, 14, 'center');
+  fillFittingText(context, t('menuPanel.hero'), heroX + heroSize / 2, heroY + 10, heroSize - 16, 14, 'center');
   drawDiamond(context, heroX + heroSize / 2, heroY + 68, 18);
 
   context.fillStyle = COLOR_HUD_MUTED;
   fillFittingText(
     context,
-    t('settings.closeHint'),
+    t('menuPanel.closeHint'),
     panelX + panelWidth / 2,
     panelY + panelHeight - 28,
     panelWidth - 32,
@@ -402,7 +452,7 @@ function drawSettingsPanel(
   );
 }
 
-function drawEnemySettingCard(
+function drawEnemyCard(
   context: CanvasRenderingContext2D,
   title: string,
   count: number,
@@ -454,21 +504,21 @@ function roundRect(
   context.closePath();
 }
 
-function drawStatusOverlay(context: CanvasRenderingContext2D, label: string, layout: FieldLayout): void {
+function drawStatusOverlay(
+  context: CanvasRenderingContext2D,
+  label: string,
+  layout: FieldLayout,
+  detail = '',
+): void {
   context.fillStyle = 'rgba(8, 10, 16, 0.45)';
   context.fillRect(layout.originX, layout.originY, layout.fieldWidth, layout.fieldHeight);
   context.fillStyle = COLOR_PLAYER;
   context.textAlign = 'center';
   context.textBaseline = 'middle';
-  fillFittingText(
-    context,
-    label,
-    layout.originX + layout.fieldWidth / 2,
-    layout.originY + layout.fieldHeight / 2,
-    layout.fieldWidth - 16,
-    28,
-    'center',
-  );
+  const centerX = layout.originX + layout.fieldWidth / 2;
+  const centerY = layout.originY + layout.fieldHeight / 2;
+  fillFittingText(context, label, centerX, centerY, layout.fieldWidth - 16, 28, 'center');
+  if (detail) fillFittingText(context, detail, centerX, centerY + 34, layout.fieldWidth - 16, 16, 'center');
 }
 
 function syncFieldCache(state: GameState, columns: number, rows: number): void {
@@ -487,21 +537,18 @@ function syncFieldCache(state: GameState, columns: number, rows: number): void {
   }
   if (!fieldContext || !fieldPixels || !fieldWords || !lastCells) return;
 
-  const backgroundWasReady = paintedBackgroundReady;
-  ensureBackgroundPixels(columns, rows);
-  const backgroundReady = Boolean(originalPixels && darkPixels);
+  ensureBackgroundPixels(columns, rows, state.backgroundId);
+  const backgroundChanged = paintedBackgroundVersion !== backgroundVersion;
   if (
     paintedRevision === state.gridRevision &&
     paintedOutlineRevision === state.outlineRevision &&
-    backgroundWasReady === backgroundReady
+    !backgroundChanged
   ) {
     return;
   }
 
   const fullRepaint =
-    paintedRevision < 0 ||
-    paintedOutlineRevision !== state.outlineRevision ||
-    backgroundWasReady !== backgroundReady;
+    paintedRevision < 0 || paintedOutlineRevision !== state.outlineRevision || backgroundChanged;
   let dirtyMinX = columns;
   let dirtyMinY = rows;
   let dirtyMaxX = -1;
@@ -522,7 +569,7 @@ function syncFieldCache(state: GameState, columns: number, rows: number): void {
       for (let x = 0; x < columns; x += 1) {
         const cell = row?.[x] ?? Cell.Empty;
         const index = rowOffset + x;
-        if (lastCells[index] !== cell || paintedRevision < 0 || backgroundWasReady !== backgroundReady) {
+        if (lastCells[index] !== cell || paintedRevision < 0 || backgroundChanged) {
           fieldWords[index] = pixelForCell(cell, index);
           lastCells[index] = cell;
           markDirty(x, y);
@@ -561,7 +608,7 @@ function syncFieldCache(state: GameState, columns: number, rows: number): void {
 
   paintedRevision = state.gridRevision;
   paintedOutlineRevision = state.outlineRevision;
-  paintedBackgroundReady = backgroundReady;
+  paintedBackgroundVersion = backgroundVersion;
 }
 
 function pixelForCell(cell: Cell, index: number): number {
@@ -580,17 +627,23 @@ let originalPixels: Uint32Array | null = null;
 let darkPixels: Uint32Array | null = null;
 let backgroundColumns = 0;
 let backgroundRows = 0;
+/** Which background the pixel buffers hold. Null stands for the Classic picture. */
+let pixelsBackgroundId: BackgroundId | null = null;
+/** Increments whenever the pixel buffers are rebuilt or dropped, so the field repaints once. */
+let backgroundVersion = 0;
+
+function dropBackgroundPixels(): void {
+  originalPixels = null;
+  darkPixels = null;
+  backgroundVersion += 1;
+}
 
 function loadBackground(backgroundUrl: string): void {
   backgroundDecoded = false;
-  originalPixels = null;
-  darkPixels = null;
-  backgroundColumns = 0;
-  backgroundRows = 0;
+  dropBackgroundPixels();
   backgroundImage.onload = () => {
     backgroundDecoded = backgroundImage.naturalWidth > 0 && backgroundImage.naturalHeight > 0;
-    originalPixels = null;
-    darkPixels = null;
+    dropBackgroundPixels();
   };
   backgroundImage.src = backgroundUrl;
   if (backgroundImage.complete && backgroundImage.naturalWidth > 0 && backgroundImage.naturalHeight > 0) {
@@ -601,9 +654,16 @@ function loadBackground(backgroundUrl: string): void {
 /** Lightness multiplier for Empty cells. Captured cells keep the picture's original lightness. */
 const EMPTY_LIGHTNESS = 0.28;
 
-function ensureBackgroundPixels(columns: number, rows: number): void {
-  if (originalPixels && darkPixels && backgroundColumns === columns && backgroundRows === rows) return;
-  if (!backgroundDecoded || backgroundImage.naturalWidth === 0 || backgroundImage.naturalHeight === 0) return;
+function ensureBackgroundPixels(columns: number, rows: number, backgroundId: BackgroundId | null): void {
+  const sameSource =
+    pixelsBackgroundId === backgroundId && backgroundColumns === columns && backgroundRows === rows;
+  if (originalPixels && darkPixels) {
+    if (sameSource) return;
+    dropBackgroundPixels();
+  }
+  const pictureReady =
+    backgroundDecoded && backgroundImage.naturalWidth > 0 && backgroundImage.naturalHeight > 0;
+  if (backgroundId === null && !pictureReady) return;
 
   const canvas = document.createElement('canvas');
   canvas.width = columns;
@@ -612,7 +672,8 @@ function ensureBackgroundPixels(columns: number, rows: number): void {
   if (!context) return;
 
   context.imageSmoothingEnabled = true;
-  context.drawImage(backgroundImage, 0, 0, columns, rows);
+  if (backgroundId === null) context.drawImage(backgroundImage, 0, 0, columns, rows);
+  else paintBackgroundTheme(context, BACKGROUND_THEMES[backgroundId], columns, rows);
   const pixels = context.getImageData(0, 0, columns, rows);
   const source = new Uint32Array(pixels.data.buffer, pixels.data.byteOffset, pixels.data.length / 4);
   const original = new Uint32Array(source.length);
@@ -627,6 +688,168 @@ function ensureBackgroundPixels(columns: number, rows: number): void {
   darkPixels = darkened;
   backgroundColumns = columns;
   backgroundRows = rows;
+  pixelsBackgroundId = backgroundId;
+  backgroundVersion += 1;
+}
+
+type PatternPainter = (context: CanvasRenderingContext2D, columns: number, rows: number) => void;
+
+interface BackgroundTheme {
+  /** Diagonal gradient, top left to bottom right. */
+  from: string;
+  to: string;
+  /** Pattern color. */
+  accent: string;
+  pattern: PatternPainter;
+}
+
+/**
+ * Captured cells show these colors as they are, and Empty cells show them darkened.
+ * Every color stays dark enough for the white diamond, the green enemies, and the white edges,
+ * so avoid light tones and strong greens here.
+ */
+const BACKGROUND_THEMES: Record<BackgroundId, BackgroundTheme> = {
+  midnightGrid: { from: '#1d3a8a', to: '#2a4fb0', accent: '#4276d6', pattern: paintGrid },
+  violetWaves: { from: '#4a1f8c', to: '#7a35b8', accent: '#9a58d6', pattern: paintWaves },
+  rustBricks: { from: '#7a2e12', to: '#a8481c', accent: '#4f1b09', pattern: paintBricks },
+  tealHexes: { from: '#0d5560', to: '#12777f', accent: '#07343b', pattern: paintHexes },
+  plumDiamonds: { from: '#6b1450', to: '#a02878', accent: '#c04a98', pattern: paintDiamonds },
+  amberDunes: { from: '#5f3f0c', to: '#8a6016', accent: '#a3741f', pattern: paintDunes },
+  oceanRings: { from: '#0b4a7a', to: '#126a9a', accent: '#2282b8', pattern: paintRings },
+  slateChecks: { from: '#2f3b4c', to: '#4a5a70', accent: '#5f7188', pattern: paintChecks },
+};
+
+function paintBackgroundTheme(
+  context: CanvasRenderingContext2D,
+  theme: BackgroundTheme,
+  columns: number,
+  rows: number,
+): void {
+  const gradient = context.createLinearGradient(0, 0, columns, rows);
+  gradient.addColorStop(0, theme.from);
+  gradient.addColorStop(1, theme.to);
+  context.fillStyle = gradient;
+  context.fillRect(0, 0, columns, rows);
+  context.fillStyle = theme.accent;
+  context.strokeStyle = theme.accent;
+  context.lineWidth = 5;
+  theme.pattern(context, columns, rows);
+}
+
+function paintGrid(context: CanvasRenderingContext2D, columns: number, rows: number): void {
+  const spacing = 64;
+  context.beginPath();
+  for (let x = spacing / 2; x < columns; x += spacing) {
+    context.moveTo(x, 0);
+    context.lineTo(x, rows);
+  }
+  for (let y = spacing / 2; y < rows; y += spacing) {
+    context.moveTo(0, y);
+    context.lineTo(columns, y);
+  }
+  context.stroke();
+}
+
+function paintWaves(context: CanvasRenderingContext2D, columns: number, rows: number): void {
+  const spacing = 48;
+  const amplitude = 18;
+  context.beginPath();
+  for (let baseline = 0; baseline <= rows + amplitude; baseline += spacing) {
+    context.moveTo(0, baseline);
+    for (let x = 8; x <= columns; x += 8) {
+      context.lineTo(x, baseline + Math.sin(x / 40) * amplitude);
+    }
+  }
+  context.stroke();
+}
+
+function paintBricks(context: CanvasRenderingContext2D, columns: number, rows: number): void {
+  const brickWidth = 128;
+  const brickHeight = 48;
+  context.beginPath();
+  for (let row = 0; row * brickHeight < rows; row += 1) {
+    const y = row * brickHeight;
+    context.moveTo(0, y);
+    context.lineTo(columns, y);
+    for (let x = row % 2 === 0 ? 0 : brickWidth / 2; x < columns; x += brickWidth) {
+      context.moveTo(x, y);
+      context.lineTo(x, y + brickHeight);
+    }
+  }
+  context.stroke();
+}
+
+function paintHexes(context: CanvasRenderingContext2D, columns: number, rows: number): void {
+  const radius = 44;
+  const stepX = radius * 1.5;
+  const stepY = radius * Math.sqrt(3);
+  context.beginPath();
+  for (let column = 0; column * stepX < columns + radius; column += 1) {
+    const offsetY = column % 2 === 0 ? 0 : stepY / 2;
+    for (let y = offsetY; y < rows + radius; y += stepY) {
+      for (let corner = 0; corner <= 6; corner += 1) {
+        const angle = (corner * Math.PI) / 3;
+        const px = column * stepX + Math.cos(angle) * radius;
+        const py = y + Math.sin(angle) * radius;
+        if (corner === 0) context.moveTo(px, py);
+        else context.lineTo(px, py);
+      }
+    }
+  }
+  context.stroke();
+}
+
+function paintDiamonds(context: CanvasRenderingContext2D, columns: number, rows: number): void {
+  const spacing = 96;
+  const half = 22;
+  context.beginPath();
+  for (let row = 0; row * spacing < (rows + spacing) * 2; row += 1) {
+    const y = (row * spacing) / 2;
+    for (let x = row % 2 === 0 ? 0 : spacing / 2; x < columns + half; x += spacing) {
+      context.moveTo(x, y - half);
+      context.lineTo(x + half, y);
+      context.lineTo(x, y + half);
+      context.lineTo(x - half, y);
+      context.closePath();
+    }
+  }
+  context.fill();
+}
+
+function paintDunes(context: CanvasRenderingContext2D, columns: number, rows: number): void {
+  const radius = 64;
+  context.beginPath();
+  for (let row = 0; row * radius < rows + radius; row += 1) {
+    const y = row * radius;
+    for (let x = row % 2 === 0 ? 0 : radius; x < columns + radius; x += radius * 2) {
+      for (const scale of [1, 0.6]) {
+        context.moveTo(x - radius * scale, y);
+        context.arc(x, y, radius * scale, Math.PI, Math.PI * 2);
+      }
+    }
+  }
+  context.stroke();
+}
+
+function paintRings(context: CanvasRenderingContext2D, columns: number, rows: number): void {
+  const centerX = columns * 0.35;
+  const centerY = rows * 0.4;
+  const reach = Math.hypot(columns, rows);
+  context.beginPath();
+  for (let radius = 28; radius < reach; radius += 44) {
+    context.moveTo(centerX + radius, centerY);
+    context.arc(centerX, centerY, radius, 0, Math.PI * 2);
+  }
+  context.stroke();
+}
+
+function paintChecks(context: CanvasRenderingContext2D, columns: number, rows: number): void {
+  const size = 64;
+  for (let y = 0; y < rows; y += size) {
+    for (let x = (y / size) % 2 === 0 ? 0 : size; x < columns; x += size * 2) {
+      context.fillRect(x, y, size, size);
+    }
+  }
 }
 
 function darkenPixel(pixel: number, lightnessScale: number): number {
@@ -687,6 +910,7 @@ const EMPTY_PIXEL = 0xff2a1d17;
 const CAPTURED_PIXEL = 0xffe06f2f;
 const TRAIL_PIXEL = 0xff25b3e6;
 
+/** Shrinks the font until the text fits, then draws it. Returns the drawn width. */
 function fillFittingText(
   context: CanvasRenderingContext2D,
   text: string,
@@ -695,7 +919,7 @@ function fillFittingText(
   maxWidth: number,
   fontSize: number,
   align: CanvasTextAlign,
-): void {
+): number {
   let size = fontSize;
   context.textAlign = align;
   context.font = `600 ${size}px system-ui, sans-serif`;
@@ -704,4 +928,5 @@ function fillFittingText(
     context.font = `600 ${size}px system-ui, sans-serif`;
   }
   context.fillText(text, x, y);
+  return context.measureText(text).width;
 }

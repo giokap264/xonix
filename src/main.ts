@@ -1,9 +1,9 @@
 import { findBackground, listBackgrounds } from './backgrounds';
 import { createGameState, startGameLoop, type GameLoop } from './game/engine';
 import { createRenderer } from './game/renderer';
-import type { Direction, InputSnapshot } from './game/types';
+import type { Direction, GameMode, InputSnapshot } from './game/types';
 import { createI18n } from './i18n';
-import { BACKGROUND_STORAGE_KEY, showBackgroundMenu } from './menu';
+import { BACKGROUND_STORAGE_KEY, MODE_STORAGE_KEY, showStartPage } from './menu';
 import './style.css';
 
 const root = document.querySelector('#app');
@@ -17,16 +17,25 @@ document.documentElement.lang = i18n.locale;
 document.title = i18n.t('app.title');
 
 const selectedBackground = findBackground(sessionStorage.getItem(BACKGROUND_STORAGE_KEY));
-if (!selectedBackground) {
-  showBackgroundMenu(app, listBackgrounds(), i18n.t, (background) => {
-    sessionStorage.setItem(BACKGROUND_STORAGE_KEY, background.id);
-    window.location.reload();
-  });
+const adventureMode: GameMode = 'adventure';
+if (sessionStorage.getItem(MODE_STORAGE_KEY) === adventureMode) {
+  startGame(adventureMode, null);
+} else if (selectedBackground) {
+  startGame('classic', selectedBackground.url);
 } else {
-  startGame(selectedBackground.url);
+  showStartPage(app, listBackgrounds(), i18n.t, {
+    onSelectAdventure: () => {
+      sessionStorage.setItem(MODE_STORAGE_KEY, adventureMode);
+      window.location.reload();
+    },
+    onSelectBackground: (background) => {
+      sessionStorage.setItem(BACKGROUND_STORAGE_KEY, background.id);
+      window.location.reload();
+    },
+  });
 }
 
-function startGame(backgroundUrl: string): void {
+function startGame(mode: GameMode, backgroundUrl: string | null): void {
   document.body.classList.remove('menu-open');
 
   const canvas = document.createElement('canvas');
@@ -35,7 +44,7 @@ function startGame(backgroundUrl: string): void {
   app.append(canvas);
 
   const renderer = createRenderer(canvas, backgroundUrl);
-  const state = createGameState();
+  const state = createGameState(mode, Math.random);
 
   const directionCounts: Record<Direction, number> = {
     up: 0,
@@ -46,7 +55,7 @@ function startGame(backgroundUrl: string): void {
   const directionStack: Direction[] = [];
   let pauseQueued = false;
   let resetQueued = false;
-  let settingsQueued = false;
+  let menuPanelQueued = false;
   let emptyEnemyDelta = 0;
   let capturedEnemyDelta = 0;
 
@@ -60,6 +69,7 @@ function startGame(backgroundUrl: string): void {
 
   const loop: GameLoop = startGameLoop({
     state,
+    random: Math.random,
     sampleInput,
     render: (current, alpha) => {
       syncCanvasSize();
@@ -89,13 +99,13 @@ function startGame(backgroundUrl: string): void {
       direction: directionStack[directionStack.length - 1] ?? null,
       togglePause: pauseQueued,
       reset: resetQueued,
-      toggleSettings: settingsQueued,
+      toggleMenuPanel: menuPanelQueued,
       emptyEnemyDelta,
       capturedEnemyDelta,
     };
     pauseQueued = false;
     resetQueued = false;
-    settingsQueued = false;
+    menuPanelQueued = false;
     emptyEnemyDelta = 0;
     capturedEnemyDelta = 0;
     return snapshot;
@@ -111,10 +121,10 @@ function startGame(backgroundUrl: string): void {
     if (event.repeat) return;
     if (event.code === 'KeyP') pauseQueued = true;
     if (event.code === 'KeyR') resetQueued = true;
-    if (event.code === 'KeyB') openBackgroundGallery();
-    if (event.code === 'KeyS' || (event.code === 'Escape' && state.settingsOpen)) {
+    if (event.code === 'KeyB') openStartPage();
+    if (event.code === 'KeyM' || (event.code === 'Escape' && state.menuPanelOpen)) {
       event.preventDefault();
-      settingsQueued = true;
+      menuPanelQueued = true;
     }
     const enemyStep = enemyCountStep(event.code);
     if (enemyStep !== 0) {
@@ -139,8 +149,9 @@ function startGame(backgroundUrl: string): void {
     }
   }
 
-  function openBackgroundGallery(): void {
+  function openStartPage(): void {
     loop.stop();
+    sessionStorage.removeItem(MODE_STORAGE_KEY);
     sessionStorage.removeItem(BACKGROUND_STORAGE_KEY);
     window.location.reload();
   }
@@ -156,6 +167,7 @@ function startGame(backgroundUrl: string): void {
       case 'KeyW':
         return 'up';
       case 'ArrowDown':
+      case 'KeyS':
         return 'down';
       case 'ArrowLeft':
       case 'KeyA':
@@ -190,7 +202,7 @@ function startGame(backgroundUrl: string): void {
     directionCounts.right = 0;
     pauseQueued = false;
     resetQueued = false;
-    settingsQueued = false;
+    menuPanelQueued = false;
     emptyEnemyDelta = 0;
     capturedEnemyDelta = 0;
   }

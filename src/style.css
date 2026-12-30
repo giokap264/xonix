@@ -53,6 +53,38 @@ canvas {
   color: #93a0b8;
 }
 
+.adventure-button {
+  display: block;
+  width: 100%;
+  margin: 0 0 32px;
+  padding: 20px 24px;
+  border: 2px solid #4276d6;
+  border-radius: 10px;
+  background: linear-gradient(120deg, #1d3a8a, #7a35b8);
+  color: #ffffff;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.adventure-button:hover,
+.adventure-button:focus-visible {
+  border-color: #e6b325;
+  outline: none;
+}
+
+.adventure-title {
+  display: block;
+  margin: 0 0 4px;
+  font-size: 24px;
+  font-weight: 700;
+}
+
+.adventure-hint {
+  display: block;
+  font-size: 15px;
+}
+
 .gallery {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));

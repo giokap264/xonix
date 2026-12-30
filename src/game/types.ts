@@ -7,12 +7,31 @@ export enum Cell {
 
 export type Direction = 'up' | 'down' | 'left' | 'right';
 
-/** One sampled control frame. Pause, reset, settings, and enemy-count changes are edge-triggered. */
+/** Classic is the open-ended single field. Adventure plays the levels in `levels.ts`. */
+export type GameMode = 'classic' | 'adventure';
+
+/** Returns a number from 0 (inclusive) to 1 (exclusive). Injected so the engine stays deterministic. */
+export type RandomSource = () => number;
+
+/** Procedural Adventure Mode backgrounds. The renderer owns how each one is painted. */
+export const BACKGROUND_IDS = [
+  'midnightGrid',
+  'violetWaves',
+  'rustBricks',
+  'tealHexes',
+  'plumDiamonds',
+  'amberDunes',
+  'oceanRings',
+  'slateChecks',
+] as const;
+export type BackgroundId = (typeof BACKGROUND_IDS)[number];
+
+/** One sampled control frame. Pause, reset, Menu Panel, and enemy-count changes are edge-triggered. */
 export interface InputSnapshot {
   direction: Direction | null;
   togglePause: boolean;
   reset: boolean;
-  toggleSettings: boolean;
+  toggleMenuPanel: boolean;
   /** Positive adds Empty-area enemies, negative removes them. */
   emptyEnemyDelta: number;
   /** Positive adds Captured-area enemies, negative removes them. */
@@ -25,6 +44,10 @@ export const GRID_ROWS = 192*4;
 /** Initial captured frame thickness, in cells. */
 export const BORDER_THICKNESS = 10;
 export const STARTING_LIVES = 5;
+/** Enemy contact with the player is ignored for this long after a respawn or a level start. */
+export const PLAYER_SHIELD_SECONDS = 1.5;
+/** How long the level-complete message stays up before the next level starts. */
+export const LEVEL_COMPLETE_SECONDS = 1.5;
 
 /** Original 10 cells/s, scaled by the same 8× factor as the grid. */
 export const PLAYER_CELLS_PER_SECOND = 80*4;
@@ -82,6 +105,19 @@ export interface EnemyState {
 }
 
 export interface GameState {
+  mode: GameMode;
+  /** Adventure level, starting at 1. Classic stays at 1. */
+  currentLevel: number;
+  /** Interior percentage that clears the level. Classic has no target. */
+  targetCapturePct: number | null;
+  /** Procedural background of the current level. Classic uses the chosen picture instead. */
+  backgroundId: BackgroundId | null;
+  /** Time left on the level-complete message. The simulation is frozen while it is above 0. */
+  levelCompleteSeconds: number;
+  /** True once the last level is cleared. */
+  victory: boolean;
+  /** Time left during which enemies cannot hit the player. An unfinished trail is never shielded. */
+  playerShieldSeconds: number;
   grid: Cell[][];
   /** Increments whenever a grid cell changes, so the renderer can skip unchanged frames. */
   gridRevision: number;
@@ -94,9 +130,9 @@ export interface GameState {
   player: PlayerState;
   enemies: EnemyState[];
   paused: boolean;
-  /** Pause state to restore when the settings panel closes. */
-  pausedBeforeSettings: boolean;
-  settingsOpen: boolean;
+  /** Pause state to restore when the Menu Panel closes. */
+  pausedBeforeMenuPanel: boolean;
+  menuPanelOpen: boolean;
   lives: number;
   /**
    * Interior captured percentage from 0 to 100.

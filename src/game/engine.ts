@@ -11,7 +11,9 @@ import {
   seedCellsForEnemy,
   setCell,
 } from './grid';
+import { FIRST_LEVEL, LAST_LEVEL, getLevelConfig, getTargetCapturePercentage } from './levels';
 import {
+  BACKGROUND_IDS,
   BORDER_THICKNESS,
   Cell,
   CAPTURED_ENEMY_COUNT,
@@ -22,13 +24,18 @@ import {
   ENEMY_SPEED_Y,
   GRID_COLUMNS,
   GRID_ROWS,
+  LEVEL_COMPLETE_SECONDS,
   PLAYER_CELLS_PER_SECOND,
+  PLAYER_SHIELD_SECONDS,
   PLAYER_VISUAL_RADIUS,
   STARTING_LIVES,
+  type BackgroundId,
   type Direction,
   type EnemyKind,
+  type GameMode,
   type GameState,
   type InputSnapshot,
+  type RandomSource,
 } from './types';
 
 /** Fixed simulation step. Player motion counts these ticks instead of raw frame time. */
@@ -46,69 +53,114 @@ export interface GameLoop {
   stop: () => void;
 }
 
-export function createGameState(): GameState {
-  const grid = createGrid(GRID_COLUMNS, GRID_ROWS, Cell.Empty);
-  initializeBorder(grid);
-
+/** `random` only picks backgrounds. Enemy placement and movement never use it. */
+export function createGameState(mode: GameMode, random: RandomSource): GameState {
   return {
-    grid,
+    ...createRound(mode, FIRST_LEVEL, null, random),
+    mode,
     gridRevision: 1,
     outlineRevision: 1,
+    paused: false,
+    pausedBeforeMenuPanel: false,
+    menuPanelOpen: false,
+  };
+}
+
+/** Restarts the current mode from the beginning. Adventure goes back to level 1. */
+export function resetGame(state: GameState, random: RandomSource): void {
+  startRound(state, FIRST_LEVEL, random);
+  state.paused = false;
+  state.pausedBeforeMenuPanel = false;
+  state.menuPanelOpen = false;
+}
+
+function startRound(state: GameState, level: number, random: RandomSource): void {
+  Object.assign(state, createRound(state.mode, level, state.backgroundId, random));
+  state.gridRevision += 1;
+  state.outlineRevision += 1;
+}
+
+/** Every field that starts over with a new round. Revisions and pause flags live outside a round. */
+type RoundState = Omit<
+  GameState,
+  'mode' | 'gridRevision' | 'outlineRevision' | 'paused' | 'pausedBeforeMenuPanel' | 'menuPanelOpen'
+>;
+
+function createRound(
+  mode: GameMode,
+  level: number,
+  previousBackgroundId: BackgroundId | null,
+  random: RandomSource,
+): RoundState {
+  const grid = createGrid(GRID_COLUMNS, GRID_ROWS, Cell.Empty);
+  initializeBorder(grid);
+  const config = mode === 'adventure' ? getLevelConfig(level) : null;
+
+  return {
+    currentLevel: level,
+    targetCapturePct: config ? getTargetCapturePercentage(config.emptyEnemies) : null,
+    backgroundId: config ? pickBackgroundId(previousBackgroundId, random) : null,
+    levelCompleteSeconds: 0,
+    victory: false,
+    playerShieldSeconds: PLAYER_SHIELD_SECONDS,
+    grid,
     dirtyCells: [],
     trailCount: 0,
-    paused: false,
-    pausedBeforeSettings: false,
-    settingsOpen: false,
     lives: STARTING_LIVES,
     capturedPercent: interiorCapturedPercent(grid),
     gameOver: false,
     player: createPlayer(),
-    enemies: createEnemies(),
+    enemies: config
+      ? createEnemies(config.emptyEnemies, config.capturedEnemies)
+      : createEnemies(ENEMY_COUNT, CAPTURED_ENEMY_COUNT),
   };
 }
 
-export function resetGame(state: GameState): void {
-  const fresh = createGameState();
-  state.grid = fresh.grid;
-  state.gridRevision += 1;
-  state.outlineRevision += 1;
-  state.dirtyCells = fresh.dirtyCells;
-  state.trailCount = fresh.trailCount;
-  state.player = fresh.player;
-  state.enemies = fresh.enemies;
-  state.paused = false;
-  state.pausedBeforeSettings = false;
-  state.settingsOpen = false;
-  state.lives = fresh.lives;
-  state.capturedPercent = fresh.capturedPercent;
-  state.gameOver = false;
+/** Picks a random background, skipping the previous one whenever there is another choice. */
+export function pickBackgroundId(previous: BackgroundId | null, random: RandomSource): BackgroundId {
+  const others = BACKGROUND_IDS.filter((id) => id !== previous);
+  const pool = others.length > 0 ? others : BACKGROUND_IDS;
+  const index = Math.min(pool.length - 1, Math.floor(random() * pool.length));
+  return pool[index] ?? BACKGROUND_IDS[0];
 }
 
-function toggleSettings(state: GameState): void {
-  if (state.settingsOpen) {
-    state.settingsOpen = false;
-    state.paused = state.pausedBeforeSettings;
+function toggleMenuPanel(state: GameState): void {
+  if (state.menuPanelOpen) {
+    state.menuPanelOpen = false;
+    state.paused = state.pausedBeforeMenuPanel;
     return;
   }
-  state.pausedBeforeSettings = state.paused;
-  state.settingsOpen = true;
+  state.pausedBeforeMenuPanel = state.paused;
+  state.menuPanelOpen = true;
   state.paused = true;
 }
 
 /**
- * Milestone 2 simulation: trail closure, iterative area capture, and hit resets.
- * Level progression, scoring persistence, and audio are intentionally omitted.
+ * One simulation step: trail closure, area capture, hit resets, and Adventure level progression.
+ * Scoring persistence and audio are intentionally omitted.
  */
-export function advanceGame(state: GameState, direction: Direction | null, dt: number): void {
-  if (state.paused || state.gameOver) return;
+export function advanceGame(
+  state: GameState,
+  direction: Direction | null,
+  dt: number,
+  random: RandomSource,
+): void {
+  if (state.paused || state.gameOver || state.victory) return;
+  const step = clampDelta(dt);
+  if (state.levelCompleteSeconds > 0) {
+    state.levelCompleteSeconds = Math.max(0, state.levelCompleteSeconds - step);
+    if (state.levelCompleteSeconds === 0) startRound(state, state.currentLevel + 1, random);
+    return;
+  }
+
+  state.playerShieldSeconds = Math.max(0, state.playerShieldSeconds - step);
   if (detectHit(state)) {
     applyHit(state);
     return;
   }
 
-  const step = clampDelta(dt);
   advancePlayer(state, direction, step);
-  if (state.gameOver) return;
+  if (isRoundOver(state)) return;
   if (detectHit(state)) {
     applyHit(state);
     return;
@@ -118,12 +170,18 @@ export function advanceGame(state: GameState, direction: Direction | null, dt: n
   if (detectHit(state)) applyHit(state);
 }
 
+/** True when play has stopped for a game over, a cleared level, or the final victory. */
+function isRoundOver(state: GameState): boolean {
+  return state.gameOver || state.victory || state.levelCompleteSeconds > 0;
+}
+
 export function startGameLoop(options: {
   state: GameState;
+  random: RandomSource;
   sampleInput: () => InputSnapshot;
   render: (state: GameState, alpha: number) => void;
 }): GameLoop {
-  const { state, sampleInput, render } = options;
+  const { state, random, sampleInput, render } = options;
   let frameId = 0;
   let lastTimestamp = 0;
   let hasTimestamp = false;
@@ -142,10 +200,11 @@ export function startGameLoop(options: {
     accumulator += frameSeconds;
 
     const input = sampleInput();
-    if (input.reset) resetGame(state);
-    else if (input.toggleSettings) toggleSettings(state);
-    else if (input.togglePause && !state.settingsOpen) state.paused = !state.paused;
-    if (!state.gameOver) {
+    if (input.reset) resetGame(state, random);
+    else if (input.toggleMenuPanel) toggleMenuPanel(state);
+    else if (input.togglePause && !state.menuPanelOpen) state.paused = !state.paused;
+    // Adventure enemy counts come from the level, so the keys only work in Classic.
+    if (state.mode === 'classic' && !state.gameOver) {
       adjustEnemyCount(state, 'empty', input.emptyEnemyDelta);
       adjustEnemyCount(state, 'captured', input.capturedEnemyDelta);
     }
@@ -153,13 +212,13 @@ export function startGameLoop(options: {
     let substeps = 0;
     while (accumulator >= FIXED_STEP_SECONDS && substeps < MAX_SUBSTEPS) {
       captureRenderPose(state);
-      advanceGame(state, input.direction, FIXED_STEP_SECONDS);
+      advanceGame(state, input.direction, FIXED_STEP_SECONDS, random);
       accumulator -= FIXED_STEP_SECONDS;
       substeps += 1;
     }
     if (substeps >= MAX_SUBSTEPS) accumulator = 0;
 
-    const alpha = state.paused || state.gameOver ? 1 : accumulator / FIXED_STEP_SECONDS;
+    const alpha = state.paused || isRoundOver(state) ? 1 : accumulator / FIXED_STEP_SECONDS;
     render(state, alpha);
     state.dirtyCells.length = 0;
     frameId = requestAnimationFrame(tick);
@@ -190,9 +249,13 @@ function createPlayer(): GameState['player'] {
   };
 }
 
-function createEnemies(): GameState['enemies'] {
+/**
+ * Empty enemies spread across the middle of the field.
+ * Captured enemies spread along the top border, on the opposite side from the player start.
+ */
+function createEnemies(requestedEmpty: number, requestedCaptured: number): GameState['enemies'] {
   const enemies: GameState['enemies'] = [];
-  const emptyCount = Math.max(1, Math.floor(ENEMY_COUNT));
+  const emptyCount = Math.max(1, Math.floor(requestedEmpty));
   const margin = BORDER_THICKNESS + ENEMY_RADIUS + 2;
   const left = margin;
   const right = GRID_COLUMNS - margin;
@@ -203,10 +266,14 @@ function createEnemies(): GameState['enemies'] {
     const slot = emptyCount === 1 ? 0.5 : index / (emptyCount - 1);
     const x = left + (right - left) * slot;
     const y = top + (bottom - top) * (index % 2 === 0 ? 0.35 : 0.65);
-    enemies.push(createEnemy(x, y, ENEMY_SPEED_X, ENEMY_SPEED_Y, 'empty'));
+    // Each pair heads a different way, so larger groups do not move as one block.
+    const pair = Math.floor(index / 2);
+    const vx = pair % 2 === 0 ? ENEMY_SPEED_X : -ENEMY_SPEED_X;
+    const vy = pair % 4 < 2 ? ENEMY_SPEED_Y : -ENEMY_SPEED_Y;
+    enemies.push(createEnemy(x, y, vx, vy, 'empty'));
   }
 
-  const capturedCount = Math.max(0, Math.floor(CAPTURED_ENEMY_COUNT));
+  const capturedCount = Math.max(0, Math.floor(requestedCaptured));
   const inset = ENEMY_RADIUS + 1;
   const capturedLeft = inset;
   const capturedRight = GRID_COLUMNS - inset;
@@ -381,7 +448,7 @@ function advancePlayer(state: GameState, direction: Direction | null, dt: number
 function tryPlayerStep(state: GameState, direction: Direction): boolean {
   const livesBefore = state.lives;
   const moved = movePlayer(state, direction);
-  if (!moved || state.gameOver || state.lives !== livesBefore) {
+  if (!moved || isRoundOver(state) || state.lives !== livesBefore) {
     state.player.moveProgress = 0;
     return false;
   }
@@ -430,6 +497,11 @@ function movePlayer(state: GameState, direction: Direction): boolean {
   state.player.y = next.y;
 
   if (destination === Cell.Captured && state.trailCount > 0) {
+    // Closing over an enemy that touches the trail would wall that enemy in, so it counts as a hit.
+    if (enemyHitsTrail(state)) {
+      applyHit(state);
+      return false;
+    }
     closeTrail(state);
   }
   return true;
@@ -445,6 +517,10 @@ function closeTrail(state: GameState): void {
   state.trailCount = 0;
   state.gridRevision += 1;
   state.outlineRevision += 1;
+  if (state.targetCapturePct !== null && state.capturedPercent >= state.targetCapturePct) {
+    if (state.currentLevel < LAST_LEVEL) state.levelCompleteSeconds = LEVEL_COMPLETE_SECONDS;
+    else state.victory = true;
+  }
 }
 
 function applyHit(state: GameState): void {
@@ -454,6 +530,7 @@ function applyHit(state: GameState): void {
   state.outlineRevision += 1;
   state.lives -= 1;
   state.player = createPlayer();
+  state.playerShieldSeconds = PLAYER_SHIELD_SECONDS;
   state.capturedPercent = interiorCapturedPercent(state.grid);
   if (state.lives <= 0) {
     state.lives = 0;
@@ -463,7 +540,8 @@ function applyHit(state: GameState): void {
 
 function detectHit(state: GameState): boolean {
   if (getCell(state.grid, state.player.x, state.player.y) === Cell.Trail) return true;
-  return enemyHitsPlayer(state) || enemyHitsTrail(state);
+  if (state.playerShieldSeconds <= 0 && enemyHitsPlayer(state)) return true;
+  return enemyHitsTrail(state);
 }
 
 /**
