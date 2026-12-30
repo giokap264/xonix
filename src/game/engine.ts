@@ -4,7 +4,6 @@ import {
   convertTrailToCaptured,
   createGrid,
   getCell,
-  hasTrail,
   inBounds,
   initializeBorder,
   interiorCapturedPercent,
@@ -13,8 +12,10 @@ import {
   setCell,
 } from './grid';
 import {
+  BORDER_THICKNESS,
   Cell,
   EMPTY_SPEED_REDUCTION_PERCENT,
+  ENEMY_COUNT,
   ENEMY_RADIUS,
   ENEMY_SPEED_X,
   ENEMY_SPEED_Y,
@@ -49,20 +50,28 @@ export function createGameState(): GameState {
 
   return {
     grid,
+    gridRevision: 1,
+    outlineRevision: 1,
+    dirtyCells: [],
+    trailCount: 0,
     paused: false,
     lives: STARTING_LIVES,
     capturedPercent: interiorCapturedPercent(grid),
     gameOver: false,
     player: createPlayer(),
-    enemy: createEnemy(),
+    enemies: createEnemies(),
   };
 }
 
 export function resetGame(state: GameState): void {
   const fresh = createGameState();
   state.grid = fresh.grid;
+  state.gridRevision += 1;
+  state.outlineRevision += 1;
+  state.dirtyCells = fresh.dirtyCells;
+  state.trailCount = fresh.trailCount;
   state.player = fresh.player;
-  state.enemy = fresh.enemy;
+  state.enemies = fresh.enemies;
   state.paused = false;
   state.lives = fresh.lives;
   state.capturedPercent = fresh.capturedPercent;
@@ -88,14 +97,14 @@ export function advanceGame(state: GameState, direction: Direction | null, dt: n
     return;
   }
 
-  advanceEnemy(state, step);
+  advanceEnemies(state, step);
   if (detectHit(state)) applyHit(state);
 }
 
 export function startGameLoop(options: {
   state: GameState;
   sampleInput: () => InputSnapshot;
-  render: (state: GameState) => void;
+  render: (state: GameState, alpha: number) => void;
 }): GameLoop {
   const { state, sampleInput, render } = options;
   let frameId = 0;
@@ -121,13 +130,16 @@ export function startGameLoop(options: {
 
     let substeps = 0;
     while (accumulator >= FIXED_STEP_SECONDS && substeps < MAX_SUBSTEPS) {
+      captureRenderPose(state);
       advanceGame(state, input.direction, FIXED_STEP_SECONDS);
       accumulator -= FIXED_STEP_SECONDS;
       substeps += 1;
     }
     if (substeps >= MAX_SUBSTEPS) accumulator = 0;
 
-    render(state);
+    const alpha = state.paused || state.gameOver ? 1 : accumulator / FIXED_STEP_SECONDS;
+    render(state, alpha);
+    state.dirtyCells.length = 0;
     frameId = requestAnimationFrame(tick);
   };
 
@@ -142,21 +154,62 @@ export function startGameLoop(options: {
 }
 
 function createPlayer(): GameState['player'] {
+  const x = Math.floor(GRID_COLUMNS / 2);
+  const y = GRID_ROWS - 1;
   return {
-    x: Math.floor(GRID_COLUMNS / 2),
-    y: GRID_ROWS - 1,
+    x,
+    y,
     direction: null,
     moveProgress: 0,
+    prevX: x,
+    prevY: y,
+    prevDirection: null,
+    prevMoveProgress: 0,
   };
 }
 
-function createEnemy(): GameState['enemy'] {
-  return {
-    x: Math.floor(GRID_COLUMNS / 2) + 0.5,
-    y: Math.floor(GRID_ROWS / 2) + 0.5,
-    vx: ENEMY_SPEED_X,
-    vy: ENEMY_SPEED_Y,
-  };
+function createEnemies(): GameState['enemies'] {
+  const count = Math.max(1, Math.floor(ENEMY_COUNT));
+  const enemies: GameState['enemies'] = [];
+  const margin = BORDER_THICKNESS + ENEMY_RADIUS + 2;
+  const left = margin;
+  const right = GRID_COLUMNS - margin;
+  const top = margin;
+  const bottom = GRID_ROWS - margin;
+
+  for (let index = 0; index < count; index += 1) {
+    const slot = count === 1 ? 0.5 : index / (count - 1);
+    const x = left + (right - left) * slot;
+    const y = top + (bottom - top) * (index % 2 === 0 ? 0.35 : 0.65);
+    enemies.push({
+      x,
+      y,
+      vx: ENEMY_SPEED_X,
+      vy: ENEMY_SPEED_Y,
+      prevX: x,
+      prevY: y,
+    });
+  }
+  return enemies;
+}
+
+function markTrailCell(state: GameState, x: number, y: number): void {
+  const columns = state.grid[0]?.length ?? 0;
+  state.dirtyCells.push(y * columns + x);
+  state.trailCount += 1;
+  state.gridRevision += 1;
+}
+
+function captureRenderPose(state: GameState): void {
+  const player = state.player;
+  player.prevX = player.x;
+  player.prevY = player.y;
+  player.prevDirection = player.direction;
+  player.prevMoveProgress = player.moveProgress;
+  for (const enemy of state.enemies) {
+    enemy.prevX = enemy.x;
+    enemy.prevY = enemy.y;
+  }
 }
 
 function clampDelta(dt: number): number {
@@ -246,12 +299,13 @@ function movePlayer(state: GameState, direction: Direction): boolean {
   const current = getCell(state.grid, state.player.x, state.player.y);
   if (current === Cell.Empty) {
     setCell(state.grid, state.player.x, state.player.y, Cell.Trail);
+    markTrailCell(state, state.player.x, state.player.y);
   }
 
   state.player.x = next.x;
   state.player.y = next.y;
 
-  if (destination === Cell.Captured && hasTrail(state.grid)) {
+  if (destination === Cell.Captured && state.trailCount > 0) {
     closeTrail(state);
   }
   return true;
@@ -259,13 +313,19 @@ function movePlayer(state: GameState, direction: Direction): boolean {
 
 function closeTrail(state: GameState): void {
   convertTrailToCaptured(state.grid);
-  const seeds = seedCellsForEnemy(state.grid, state.enemy.x, state.enemy.y);
+  const seeds = state.enemies.flatMap((enemy) => seedCellsForEnemy(state.grid, enemy.x, enemy.y));
   captureFromSeeds(state.grid, seeds);
   state.capturedPercent = interiorCapturedPercent(state.grid);
+  state.trailCount = 0;
+  state.gridRevision += 1;
+  state.outlineRevision += 1;
 }
 
 function applyHit(state: GameState): void {
   clearTrail(state.grid);
+  state.trailCount = 0;
+  state.gridRevision += 1;
+  state.outlineRevision += 1;
   state.lives -= 1;
   state.player = createPlayer();
   state.capturedPercent = interiorCapturedPercent(state.grid);
@@ -285,15 +345,20 @@ function detectHit(state: GameState): boolean {
  * Trail painting and capture still use the single cell the player occupies.
  */
 function enemyHitsPlayer(state: GameState): boolean {
-  const { enemy, player } = state;
-  const dx = enemy.x - (player.x + 0.5);
-  const dy = enemy.y - (player.y + 0.5);
+  const { player } = state;
   const reach = ENEMY_RADIUS + PLAYER_VISUAL_RADIUS;
-  return dx * dx + dy * dy <= reach * reach;
+  return state.enemies.some((enemy) => {
+    const dx = enemy.x - (player.x + 0.5);
+    const dy = enemy.y - (player.y + 0.5);
+    return dx * dx + dy * dy <= reach * reach;
+  });
 }
 
 function enemyHitsTrail(state: GameState): boolean {
-  const { enemy, grid } = state;
+  return state.enemies.some((enemy) => enemyCircleHitsTrail(state.grid, enemy));
+}
+
+function enemyCircleHitsTrail(grid: Cell[][], enemy: GameState['enemies'][number]): boolean {
   const rows = grid.length;
   const columns = grid[0]?.length ?? 0;
   const minX = Math.floor(enemy.x - ENEMY_RADIUS);
@@ -319,23 +384,28 @@ function circleOverlapsCell(cx: number, cy: number, radius: number, cellX: numbe
   return dx * dx + dy * dy <= radius * radius;
 }
 
-function advanceEnemy(state: GameState, dt: number): void {
+function advanceEnemies(state: GameState, dt: number): void {
   if (dt <= 0) return;
-  const enemy = state.enemy;
+  for (const enemy of state.enemies) {
+    advanceEnemy(state.grid, enemy, dt);
+  }
+}
+
+function advanceEnemy(grid: Cell[][], enemy: GameState['enemies'][number], dt: number): void {
   const speed = Math.hypot(enemy.vx, enemy.vy);
   const steps = stepsForDistance(speed * dt, ENEMY_MAX_DISTANCE_PER_STEP);
   const slice = dt / steps;
 
   for (let step = 0; step < steps; step += 1) {
     const nextX = enemy.x + enemy.vx * slice;
-    if (circleHitsCaptured(state.grid, nextX, enemy.y, ENEMY_RADIUS)) {
+    if (circleHitsCaptured(grid, nextX, enemy.y, ENEMY_RADIUS)) {
       enemy.vx = -enemy.vx;
     } else {
       enemy.x = nextX;
     }
 
     const nextY = enemy.y + enemy.vy * slice;
-    if (circleHitsCaptured(state.grid, enemy.x, nextY, ENEMY_RADIUS)) {
+    if (circleHitsCaptured(grid, enemy.x, nextY, ENEMY_RADIUS)) {
       enemy.vy = -enemy.vy;
     } else {
       enemy.y = nextY;

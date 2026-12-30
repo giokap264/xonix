@@ -1,7 +1,6 @@
-import type { GameState } from './types';
+import type { Direction, GameState } from './types';
 import { Cell, ENEMY_RADIUS, PLAYER_VISUAL_RADIUS } from './types';
 import type { Translator } from '../i18n';
-import fieldBackgroundUrl from '../assets/field-background.jpg';
 
 const HUD_HEIGHT = 72;
 const FIELD_PADDING = 12;
@@ -12,17 +11,20 @@ const COLOR_PLAYER = '#f4f7fb';
 const COLOR_ENEMY = '#ff4d6d';
 const COLOR_HUD = '#d7e0f2';
 const COLOR_HUD_MUTED = '#93a0b8';
+const COLOR_TERRITORY_EDGE = '#ffffff';
 
 export interface Renderer {
   resize: (cssWidth: number, cssHeight: number, devicePixelRatio: number) => void;
-  draw: (state: GameState, t: Translator) => void;
+  draw: (state: GameState, t: Translator, alpha?: number) => void;
 }
 
-export function createRenderer(canvas: HTMLCanvasElement): Renderer {
+export function createRenderer(canvas: HTMLCanvasElement, backgroundUrl: string): Renderer {
   const context = canvas.getContext('2d');
   if (!context) {
     throw new Error('Canvas 2D context is unavailable');
   }
+
+  loadBackground(backgroundUrl);
 
   let width = 0;
   let height = 0;
@@ -43,7 +45,7 @@ export function createRenderer(canvas: HTMLCanvasElement): Renderer {
       context.setTransform(scaleX, 0, 0, scaleY, 0, 0);
     },
 
-    draw(state: GameState, t: Translator) {
+    draw(state: GameState, t: Translator, alpha = 1) {
       if (width <= 0 || height <= 0) return;
 
       context.fillStyle = COLOR_PAGE;
@@ -52,7 +54,7 @@ export function createRenderer(canvas: HTMLCanvasElement): Renderer {
 
       const layout = fieldLayout(state, width, height);
       if (!layout) return;
-      drawField(context, state, layout);
+      drawField(context, state, layout, alpha);
       if (state.gameOver) drawStatusOverlay(context, t('hud.statusGameOver'), layout);
       else if (state.paused) drawStatusOverlay(context, t('hud.statusPaused'), layout);
     },
@@ -127,11 +129,18 @@ function statusKey(state: GameState): string {
 let fieldBuffer: HTMLCanvasElement | null = null;
 let fieldContext: CanvasRenderingContext2D | null = null;
 let fieldPixels: ImageData | null = null;
+let fieldWords: Uint32Array | null = null;
+let lastCells: Uint8Array | null = null;
+let paintedRevision = -1;
+let paintedOutlineRevision = -1;
+let paintedBackgroundReady = false;
 const trailCells: number[] = [];
+const outlineVertical: number[] = [];
+const outlineHorizontal: number[] = [];
 
-function drawField(context: CanvasRenderingContext2D, state: GameState, layout: FieldLayout): void {
+function drawField(context: CanvasRenderingContext2D, state: GameState, layout: FieldLayout, alpha: number): void {
   const { originX, originY, cellSize, columns, rows, fieldWidth, fieldHeight } = layout;
-  paintFieldBuffer(state, columns, rows);
+  syncFieldCache(state, columns, rows);
   if (fieldBuffer) {
     context.imageSmoothingEnabled = true;
     context.drawImage(fieldBuffer, originX, originY, fieldWidth, fieldHeight);
@@ -141,8 +150,10 @@ function drawField(context: CanvasRenderingContext2D, state: GameState, layout: 
   // screen pixel per cell, drawImage can skip that column or row, so the trail is
   // redrawn at a minimum of one screen pixel. Collision still uses the grid cell.
   drawVisibleTrail(context, layout);
+  drawCapturedEmptyBorder(context, layout);
 
-  const playerCenter = playerDrawCenter(state);
+  const blend = Math.min(1, Math.max(0, alpha));
+  const playerCenter = playerDrawCenter(state, blend);
   const playerRadius = Math.max(5, cellSize * PLAYER_VISUAL_RADIUS);
   drawDiamond(
     context,
@@ -152,31 +163,119 @@ function drawField(context: CanvasRenderingContext2D, state: GameState, layout: 
   );
 
   context.fillStyle = COLOR_ENEMY;
+  for (const enemy of state.enemies) {
+    const x = enemy.prevX + (enemy.x - enemy.prevX) * blend;
+    const y = enemy.prevY + (enemy.y - enemy.prevY) * blend;
+    context.beginPath();
+    context.arc(
+      originX + x * cellSize,
+      originY + y * cellSize,
+      Math.max(5, cellSize * ENEMY_RADIUS),
+      0,
+      Math.PI * 2,
+    );
+    context.fill();
+  }
+}
+
+/** White one-pixel edges wherever Captured territory, including the initial border, meets Empty. */
+function drawCapturedEmptyBorder(context: CanvasRenderingContext2D, layout: FieldLayout): void {
+  const { originX, originY, cellSize } = layout;
+  context.save();
+  context.strokeStyle = COLOR_TERRITORY_EDGE;
+  context.lineWidth = 1;
   context.beginPath();
-  context.arc(
-    originX + state.enemy.x * cellSize,
-    originY + state.enemy.y * cellSize,
-    Math.max(5, cellSize * ENEMY_RADIUS),
-    0,
-    Math.PI * 2,
+
+  for (let index = 0; index < outlineVertical.length; index += 3) {
+    const x = outlineVertical[index] ?? 0;
+    const y0 = outlineVertical[index + 1] ?? 0;
+    const y1 = outlineVertical[index + 2] ?? 0;
+    const px = originX + x * cellSize;
+    context.moveTo(px, originY + y0 * cellSize);
+    context.lineTo(px, originY + y1 * cellSize);
+  }
+
+  for (let index = 0; index < outlineHorizontal.length; index += 3) {
+    const y = outlineHorizontal[index] ?? 0;
+    const x0 = outlineHorizontal[index + 1] ?? 0;
+    const x1 = outlineHorizontal[index + 2] ?? 0;
+    const py = originY + y * cellSize;
+    context.moveTo(originX + x0 * cellSize, py);
+    context.lineTo(originX + x1 * cellSize, py);
+  }
+
+  context.stroke();
+  context.restore();
+}
+
+function isCapturedEmptyPair(first: number, second: number): boolean {
+  return (
+    (first === Cell.Captured && second === Cell.Empty) ||
+    (first === Cell.Empty && second === Cell.Captured)
   );
-  context.fill();
+}
+
+function rebuildOutline(grid: Cell[][], columns: number, rows: number): void {
+  outlineVertical.length = 0;
+  outlineHorizontal.length = 0;
+
+  for (let x = 0; x < columns - 1; x += 1) {
+    let runStart = -1;
+    for (let y = 0; y <= rows; y += 1) {
+      const left = grid[y]?.[x] ?? Cell.Empty;
+      const right = grid[y]?.[x + 1] ?? Cell.Empty;
+      const edge = y < rows && isCapturedEmptyPair(left, right);
+      if (edge && runStart < 0) runStart = y;
+      if (!edge && runStart >= 0) {
+        outlineVertical.push(x + 1, runStart, y);
+        runStart = -1;
+      }
+    }
+  }
+
+  for (let y = 0; y < rows - 1; y += 1) {
+    const row = grid[y];
+    const next = grid[y + 1];
+    let runStart = -1;
+    for (let x = 0; x <= columns; x += 1) {
+      const edge = x < columns && isCapturedEmptyPair(row?.[x] ?? Cell.Empty, next?.[x] ?? Cell.Empty);
+      if (edge && runStart < 0) runStart = x;
+      if (!edge && runStart >= 0) {
+        outlineHorizontal.push(y + 1, runStart, x);
+        runStart = -1;
+      }
+    }
+  }
 }
 
 /**
  * Visual interpolation only. Collision and trail rules use the simulated cell,
  * while the diamond is drawn larger than that cell so it stays wider than the trail.
  */
-function playerDrawCenter(state: GameState): { x: number; y: number } {
+function playerDrawCenter(state: GameState, alpha: number): { x: number; y: number } {
   const player = state.player;
-  let x = player.x + 0.5;
-  let y = player.y + 0.5;
-  if (!player.direction || player.moveProgress <= 0 || player.moveProgress >= 1) {
+  const from = playerPoseCenter(player.prevX, player.prevY, player.prevDirection, player.prevMoveProgress);
+  const to = playerPoseCenter(player.x, player.y, player.direction, player.moveProgress);
+  return {
+    x: from.x + (to.x - from.x) * alpha,
+    y: from.y + (to.y - from.y) * alpha,
+  };
+}
+
+function playerPoseCenter(
+  cellX: number,
+  cellY: number,
+  direction: Direction | null,
+  moveProgress: number,
+): { x: number; y: number } {
+  let x = cellX + 0.5;
+  let y = cellY + 0.5;
+  if (!direction || moveProgress <= 0 || moveProgress >= 1) {
     return { x, y };
   }
 
-  const back = 1 - player.moveProgress;
-  switch (player.direction) {
+  const back = 1 - moveProgress;
+  switch (direction) {
     case 'up':
       y += back;
       break;
@@ -236,34 +335,97 @@ function drawStatusOverlay(context: CanvasRenderingContext2D, label: string, lay
   );
 }
 
-function paintFieldBuffer(state: GameState, columns: number, rows: number): void {
+function syncFieldCache(state: GameState, columns: number, rows: number): void {
   if (!fieldBuffer || !fieldContext || !fieldPixels || fieldBuffer.width !== columns || fieldBuffer.height !== rows) {
     fieldBuffer = document.createElement('canvas');
     fieldBuffer.width = columns;
     fieldBuffer.height = rows;
     fieldContext = fieldBuffer.getContext('2d', { willReadFrequently: true });
     fieldPixels = fieldContext ? fieldContext.createImageData(columns, rows) : null;
+    fieldWords = fieldPixels
+      ? new Uint32Array(fieldPixels.data.buffer, fieldPixels.data.byteOffset, fieldPixels.data.length / 4)
+      : null;
+    lastCells = new Uint8Array(columns * rows);
+    paintedRevision = -1;
+    paintedOutlineRevision = -1;
   }
-  if (!fieldContext || !fieldPixels) return;
+  if (!fieldContext || !fieldPixels || !fieldWords || !lastCells) return;
 
+  const backgroundWasReady = paintedBackgroundReady;
   ensureBackgroundPixels(columns, rows);
+  const backgroundReady = Boolean(originalPixels && darkPixels);
+  if (
+    paintedRevision === state.gridRevision &&
+    paintedOutlineRevision === state.outlineRevision &&
+    backgroundWasReady === backgroundReady
+  ) {
+    return;
+  }
 
-  const words = new Uint32Array(fieldPixels.data.buffer, fieldPixels.data.byteOffset, fieldPixels.data.length / 4);
-  trailCells.length = 0;
-  for (let y = 0; y < rows; y += 1) {
-    const row = state.grid[y];
-    const rowOffset = y * columns;
-    for (let x = 0; x < columns; x += 1) {
-      const cell = row?.[x] ?? Cell.Empty;
-      const index = rowOffset + x;
-      words[index] = pixelForCell(cell, index);
-      if (cell === Cell.Trail) {
-        trailCells.push(x, y);
+  const fullRepaint =
+    paintedRevision < 0 ||
+    paintedOutlineRevision !== state.outlineRevision ||
+    backgroundWasReady !== backgroundReady;
+  let dirtyMinX = columns;
+  let dirtyMinY = rows;
+  let dirtyMaxX = -1;
+  let dirtyMaxY = -1;
+
+  const markDirty = (x: number, y: number): void => {
+    if (x < dirtyMinX) dirtyMinX = x;
+    if (y < dirtyMinY) dirtyMinY = y;
+    if (x > dirtyMaxX) dirtyMaxX = x;
+    if (y > dirtyMaxY) dirtyMaxY = y;
+  };
+
+  if (fullRepaint) {
+    trailCells.length = 0;
+    for (let y = 0; y < rows; y += 1) {
+      const row = state.grid[y];
+      const rowOffset = y * columns;
+      for (let x = 0; x < columns; x += 1) {
+        const cell = row?.[x] ?? Cell.Empty;
+        const index = rowOffset + x;
+        if (lastCells[index] !== cell || paintedRevision < 0 || backgroundWasReady !== backgroundReady) {
+          fieldWords[index] = pixelForCell(cell, index);
+          lastCells[index] = cell;
+          markDirty(x, y);
+        }
+        if (cell === Cell.Trail) trailCells.push(x, y);
       }
+    }
+    rebuildOutline(state.grid, columns, rows);
+  } else {
+    for (const packed of state.dirtyCells) {
+      const x = packed % columns;
+      const y = Math.floor(packed / columns);
+      const cell = state.grid[y]?.[x] ?? Cell.Empty;
+      if (lastCells[packed] === cell) continue;
+      fieldWords[packed] = pixelForCell(cell, packed);
+      lastCells[packed] = cell;
+      markDirty(x, y);
+      if (cell === Cell.Trail) trailCells.push(x, y);
     }
   }
 
-  fieldContext.putImageData(fieldPixels, 0, 0);
+  if (dirtyMaxX >= 0) {
+    if (fullRepaint) fieldContext.putImageData(fieldPixels, 0, 0);
+    else {
+      fieldContext.putImageData(
+        fieldPixels,
+        0,
+        0,
+        dirtyMinX,
+        dirtyMinY,
+        dirtyMaxX - dirtyMinX + 1,
+        dirtyMaxY - dirtyMinY + 1,
+      );
+    }
+  }
+
+  paintedRevision = state.gridRevision;
+  paintedOutlineRevision = state.outlineRevision;
+  paintedBackgroundReady = backgroundReady;
 }
 
 function pixelForCell(cell: Cell, index: number): number {
@@ -276,19 +438,36 @@ function pixelForCell(cell: Cell, index: number): number {
 
 const backgroundImage = new Image();
 backgroundImage.decoding = 'async';
-backgroundImage.src = fieldBackgroundUrl;
 
+let backgroundDecoded = false;
 let originalPixels: Uint32Array | null = null;
 let darkPixels: Uint32Array | null = null;
 let backgroundColumns = 0;
 let backgroundRows = 0;
+
+function loadBackground(backgroundUrl: string): void {
+  backgroundDecoded = false;
+  originalPixels = null;
+  darkPixels = null;
+  backgroundColumns = 0;
+  backgroundRows = 0;
+  backgroundImage.onload = () => {
+    backgroundDecoded = backgroundImage.naturalWidth > 0 && backgroundImage.naturalHeight > 0;
+    originalPixels = null;
+    darkPixels = null;
+  };
+  backgroundImage.src = backgroundUrl;
+  if (backgroundImage.complete && backgroundImage.naturalWidth > 0 && backgroundImage.naturalHeight > 0) {
+    backgroundDecoded = true;
+  }
+}
 
 /** Lightness multiplier for Empty cells. Captured cells keep the picture's original lightness. */
 const EMPTY_LIGHTNESS = 0.28;
 
 function ensureBackgroundPixels(columns: number, rows: number): void {
   if (originalPixels && darkPixels && backgroundColumns === columns && backgroundRows === rows) return;
-  if (!backgroundImage.complete || backgroundImage.naturalWidth === 0 || backgroundImage.naturalHeight === 0) return;
+  if (!backgroundDecoded || backgroundImage.naturalWidth === 0 || backgroundImage.naturalHeight === 0) return;
 
   const canvas = document.createElement('canvas');
   canvas.width = columns;

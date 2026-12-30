@@ -1,7 +1,9 @@
+import { findBackground, listBackgrounds } from './backgrounds';
 import { createGameState, startGameLoop, type GameLoop } from './game/engine';
 import { createRenderer } from './game/renderer';
 import type { Direction, InputSnapshot } from './game/types';
 import { createI18n } from './i18n';
+import { BACKGROUND_STORAGE_KEY, showBackgroundMenu } from './menu';
 import './style.css';
 
 const root = document.querySelector('#app');
@@ -14,123 +16,146 @@ const i18n = createI18n();
 document.documentElement.lang = i18n.locale;
 document.title = i18n.t('app.title');
 
-const canvas = document.createElement('canvas');
-canvas.setAttribute('role', 'img');
-canvas.setAttribute('aria-label', i18n.t('app.title'));
-app.append(canvas);
-
-const renderer = createRenderer(canvas);
-const state = createGameState();
-
-const directionCounts: Record<Direction, number> = {
-  up: 0,
-  down: 0,
-  left: 0,
-  right: 0,
-};
-const directionStack: Direction[] = [];
-let pauseQueued = false;
-let resetQueued = false;
-
-window.addEventListener('keydown', onKeyDown);
-window.addEventListener('keyup', onKeyUp);
-window.addEventListener('blur', clearHeldInput);
-window.addEventListener('resize', syncCanvasSize);
-
-syncCanvasSize();
-
-const loop: GameLoop = startGameLoop({
-  state,
-  sampleInput,
-  render: (current) => {
-    syncCanvasSize();
-    renderer.draw(current, i18n.t);
-  },
-});
-
-if (import.meta.hot) {
-  import.meta.hot.dispose(() => {
-    loop.stop();
-    window.removeEventListener('keydown', onKeyDown);
-    window.removeEventListener('keyup', onKeyUp);
-    window.removeEventListener('blur', clearHeldInput);
-    window.removeEventListener('resize', syncCanvasSize);
+const selectedBackground = findBackground(sessionStorage.getItem(BACKGROUND_STORAGE_KEY));
+if (!selectedBackground) {
+  showBackgroundMenu(app, listBackgrounds(), i18n.t, (background) => {
+    sessionStorage.setItem(BACKGROUND_STORAGE_KEY, background.id);
+    window.location.reload();
   });
+} else {
+  startGame(selectedBackground.url);
 }
 
-function syncCanvasSize(): void {
-  const rect = app.getBoundingClientRect();
-  const ratio = window.devicePixelRatio || 1;
-  renderer.resize(rect.width, rect.height, ratio);
-}
+function startGame(backgroundUrl: string): void {
+  document.body.classList.remove('menu-open');
 
-function sampleInput(): InputSnapshot {
-  const snapshot: InputSnapshot = {
-    direction: directionStack[directionStack.length - 1] ?? null,
-    togglePause: pauseQueued,
-    reset: resetQueued,
+  const canvas = document.createElement('canvas');
+  canvas.setAttribute('role', 'img');
+  canvas.setAttribute('aria-label', i18n.t('app.title'));
+  app.append(canvas);
+
+  const renderer = createRenderer(canvas, backgroundUrl);
+  const state = createGameState();
+
+  const directionCounts: Record<Direction, number> = {
+    up: 0,
+    down: 0,
+    left: 0,
+    right: 0,
   };
-  pauseQueued = false;
-  resetQueued = false;
-  return snapshot;
-}
+  const directionStack: Direction[] = [];
+  let pauseQueued = false;
+  let resetQueued = false;
 
-function onKeyDown(event: KeyboardEvent): void {
-  const direction = directionFromCode(event.code);
-  if (direction) {
-    event.preventDefault();
-    if (!event.repeat) pushDirection(direction);
-    return;
+  window.addEventListener('keydown', onKeyDown);
+  window.addEventListener('keyup', onKeyUp);
+  window.addEventListener('blur', clearHeldInput);
+  window.addEventListener('resize', syncCanvasSize);
+  document.addEventListener('fullscreenchange', syncCanvasSize);
+
+  syncCanvasSize();
+
+  const loop: GameLoop = startGameLoop({
+    state,
+    sampleInput,
+    render: (current, alpha) => {
+      syncCanvasSize();
+      renderer.draw(current, i18n.t, alpha);
+    },
+  });
+
+  if (import.meta.hot) {
+    import.meta.hot.dispose(() => {
+      loop.stop();
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', clearHeldInput);
+      window.removeEventListener('resize', syncCanvasSize);
+      document.removeEventListener('fullscreenchange', syncCanvasSize);
+    });
   }
-  if (event.repeat) return;
-  if (event.code === 'KeyP') pauseQueued = true;
-  if (event.code === 'KeyR') resetQueued = true;
-}
 
-function onKeyUp(event: KeyboardEvent): void {
-  const direction = directionFromCode(event.code);
-  if (direction) releaseDirection(direction);
-}
-
-function directionFromCode(code: string): Direction | null {
-  switch (code) {
-    case 'ArrowUp':
-    case 'KeyW':
-      return 'up';
-    case 'ArrowDown':
-    case 'KeyS':
-      return 'down';
-    case 'ArrowLeft':
-    case 'KeyA':
-      return 'left';
-    case 'ArrowRight':
-    case 'KeyD':
-      return 'right';
-    default:
-      return null;
+  function syncCanvasSize(): void {
+    const rect = app.getBoundingClientRect();
+    const ratio = window.devicePixelRatio || 1;
+    renderer.resize(rect.width, rect.height, ratio);
   }
-}
 
-function pushDirection(direction: Direction): void {
-  if (directionCounts[direction] === 0) directionStack.push(direction);
-  directionCounts[direction] += 1;
-}
-
-function releaseDirection(direction: Direction): void {
-  if (directionCounts[direction] === 0) return;
-  directionCounts[direction] -= 1;
-  if (directionCounts[direction] === 0) {
-    const index = directionStack.lastIndexOf(direction);
-    if (index >= 0) directionStack.splice(index, 1);
+  function sampleInput(): InputSnapshot {
+    const snapshot: InputSnapshot = {
+      direction: directionStack[directionStack.length - 1] ?? null,
+      togglePause: pauseQueued,
+      reset: resetQueued,
+    };
+    pauseQueued = false;
+    resetQueued = false;
+    return snapshot;
   }
-}
 
-function clearHeldInput(): void {
-  directionStack.length = 0;
-  directionCounts.up = 0;
-  directionCounts.down = 0;
-  directionCounts.left = 0;
-  directionCounts.right = 0;
-  pauseQueued = false;
-  resetQueued = false;
+  function onKeyDown(event: KeyboardEvent): void {
+    const direction = directionFromCode(event.code);
+    if (direction) {
+      event.preventDefault();
+      if (!event.repeat) pushDirection(direction);
+      return;
+    }
+    if (event.repeat) return;
+    if (event.code === 'KeyP') pauseQueued = true;
+    if (event.code === 'KeyR') resetQueued = true;
+    if (event.code === 'KeyB') openBackgroundGallery();
+  }
+
+  function openBackgroundGallery(): void {
+    loop.stop();
+    sessionStorage.removeItem(BACKGROUND_STORAGE_KEY);
+    window.location.reload();
+  }
+
+  function onKeyUp(event: KeyboardEvent): void {
+    const direction = directionFromCode(event.code);
+    if (direction) releaseDirection(direction);
+  }
+
+  function directionFromCode(code: string): Direction | null {
+    switch (code) {
+      case 'ArrowUp':
+      case 'KeyW':
+        return 'up';
+      case 'ArrowDown':
+      case 'KeyS':
+        return 'down';
+      case 'ArrowLeft':
+      case 'KeyA':
+        return 'left';
+      case 'ArrowRight':
+      case 'KeyD':
+        return 'right';
+      default:
+        return null;
+    }
+  }
+
+  function pushDirection(direction: Direction): void {
+    if (directionCounts[direction] === 0) directionStack.push(direction);
+    directionCounts[direction] += 1;
+  }
+
+  function releaseDirection(direction: Direction): void {
+    if (directionCounts[direction] === 0) return;
+    directionCounts[direction] -= 1;
+    if (directionCounts[direction] === 0) {
+      const index = directionStack.lastIndexOf(direction);
+      if (index >= 0) directionStack.splice(index, 1);
+    }
+  }
+
+  function clearHeldInput(): void {
+    directionStack.length = 0;
+    directionCounts.up = 0;
+    directionCounts.down = 0;
+    directionCounts.left = 0;
+    directionCounts.right = 0;
+    pauseQueued = false;
+    resetQueued = false;
+  }
 }

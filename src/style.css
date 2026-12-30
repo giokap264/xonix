@@ -12,8 +12,18 @@ body {
   overflow: hidden;
 }
 
+body.menu-open {
+  overflow: auto;
+}
+
 #app {
   display: flex;
+  min-height: 100%;
+}
+
+body.menu-open #app {
+  display: block;
+  height: auto;
   min-height: 100%;
 }
 
@@ -23,4 +33,52 @@ canvas {
   height: 100%;
   touch-action: none;
   user-select: none;
+}
+
+.menu {
+  box-sizing: border-box;
+  width: min(1120px, 100%);
+  margin: 0 auto;
+  padding: 28px 20px 40px;
+  font-family: system-ui, sans-serif;
+}
+
+.menu h1 {
+  margin: 0 0 8px;
+  font-size: 28px;
+}
+
+.menu-hint {
+  margin: 0 0 24px;
+  color: #93a0b8;
+}
+
+.gallery {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 16px;
+}
+
+.gallery-item {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 2px solid #2a3548;
+  border-radius: 10px;
+  overflow: hidden;
+  background: #151b27;
+  cursor: pointer;
+}
+
+.gallery-item:hover,
+.gallery-item:focus-visible {
+  border-color: #e6b325;
+  outline: none;
+}
+
+.gallery-item img {
+  display: block;
+  width: 100%;
+  aspect-ratio: 5 / 3;
+  object-fit: cover;
 }

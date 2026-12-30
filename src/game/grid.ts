@@ -159,6 +159,7 @@ export function seedCellsForEnemy(grid: Cell[][], x: number, y: number): GridPoi
 /**
  * Iterative 4-connected flood fill.
  * Empty cells reachable from `seeds` stay open. Every other Empty cell becomes Captured.
+ * Seeds from every enemy are combined so each enemy keeps its own open region.
  * An empty seed list captures every remaining Empty cell, which is the no-enemy fallback.
  * Trail cells should already have been converted to Captured so they block the fill.
  */

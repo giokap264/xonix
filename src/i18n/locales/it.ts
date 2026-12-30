@@ -4,6 +4,11 @@ const it: Messages = {
   app: {
     title: 'Xonix',
   },
+  menu: {
+    title: 'Scegli uno sfondo',
+    hint: 'Seleziona un\'immagine per iniziare la partita.',
+    preview: 'Anteprima sfondo {name}',
+  },
   hud: {
     title: 'Xonix',
     statusPlaying: 'In gioco',
@@ -11,7 +16,7 @@ const it: Messages = {
     statusGameOver: 'Fine partita',
     captured: 'Catturato {percent}%',
     lives: 'Vite {count}',
-    controls: 'Muovi: frecce / WASD    Pausa: P    Reset: R',
+    controls: 'Muovi: frecce / WASD    Pausa: P    Reset: R    Sfondi: B',
   },
 };
 
