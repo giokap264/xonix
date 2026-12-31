@@ -95,8 +95,11 @@ export function hasTrail(grid: Cell[][]): boolean {
   return false;
 }
 
+/** Called for each cell that a capture turns into Captured territory. */
+export type CellVisitor = (x: number, y: number) => void;
+
 /** Converts every trail cell into captured territory. Returns how many cells changed. */
-export function convertTrailToCaptured(grid: Cell[][]): number {
+export function convertTrailToCaptured(grid: Cell[][], visit?: CellVisitor): number {
   let converted = 0;
   for (let y = 0; y < grid.length; y += 1) {
     const row = grid[y];
@@ -105,6 +108,7 @@ export function convertTrailToCaptured(grid: Cell[][]): number {
       if (row[x] === Cell.Trail) {
         row[x] = Cell.Captured;
         converted += 1;
+        visit?.(x, y);
       }
     }
   }
@@ -163,7 +167,11 @@ export function seedCellsForEnemy(grid: Cell[][], x: number, y: number): GridPoi
  * An empty seed list captures every remaining Empty cell, which is the no-enemy fallback.
  * Trail cells should already have been converted to Captured so they block the fill.
  */
-export function captureFromSeeds(grid: Cell[][], seeds: ReadonlyArray<GridPoint>): void {
+export function captureFromSeeds(
+  grid: Cell[][],
+  seeds: ReadonlyArray<GridPoint>,
+  visit?: CellVisitor,
+): void {
   const rows = grid.length;
   const columns = grid[0]?.length ?? 0;
   if (columns === 0 || rows === 0) return;
@@ -202,6 +210,7 @@ export function captureFromSeeds(grid: Cell[][], seeds: ReadonlyArray<GridPoint>
       const index = y * columns + x;
       if (getCell(grid, x, y) === Cell.Empty && reachable[index] === 0) {
         setCell(grid, x, y, Cell.Captured);
+        visit?.(x, y);
       }
     }
   }

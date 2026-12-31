@@ -17,6 +17,7 @@ const it: Messages = {
     statusPaused: 'In pausa',
     statusGameOver: 'Fine partita',
     captured: 'Catturato {percent}%',
+    captureGain: '+{percent}%',
     lives: 'Vite {count}',
     controls: 'Muovi: frecce / WASD    Pausa: P    Reset: R    Sfondi: B    Menu: M',
     enemyControls: 'Nemici vuoti: +/-    Nemici catturati: Shift +/-',

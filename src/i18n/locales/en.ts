@@ -17,6 +17,7 @@ const en: Messages = {
     statusPaused: 'Paused',
     statusGameOver: 'Game over',
     captured: 'Captured {percent}%',
+    captureGain: '+{percent}%',
     lives: 'Lives {count}',
     controls: 'Move: arrows / WASD    Pause: P    Reset: R    Backgrounds: B    Menu: M',
     enemyControls: 'Empty enemies: +/-    Captured enemies: Shift +/-',

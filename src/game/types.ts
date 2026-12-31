@@ -48,6 +48,8 @@ export const STARTING_LIVES = 5;
 export const PLAYER_SHIELD_SECONDS = 1.5;
 /** How long the level-complete message stays up before the next level starts. */
 export const LEVEL_COMPLETE_SECONDS = 1.5;
+/** How long the captured-area gain stays on screen after a capture. */
+export const CAPTURE_POPUP_SECONDS = 1.4;
 
 /** Original 10 cells/s, scaled by the same 8× factor as the grid. */
 export const PLAYER_CELLS_PER_SECOND = 80*4;
@@ -89,6 +91,17 @@ export interface PlayerState {
 /** Empty-area enemies stay in open cells. Captured-area enemies stay on claimed cells. */
 export type EnemyKind = 'empty' | 'captured';
 
+/** Gain from the latest capture, shown at the center of the newly claimed cells. */
+export interface CapturePopup {
+  /** Interior percentage points added by that capture. */
+  incrementPercent: number;
+  /** Center of the newly captured cells, in cell units. */
+  x: number;
+  y: number;
+  /** Seconds since the capture. The popup is gone once this reaches `CAPTURE_POPUP_SECONDS`. */
+  ageSeconds: number;
+}
+
 /**
  * Enemy position is continuous, in cell units (not pixels).
  * The origin is the top-left corner of the grid.
@@ -118,6 +131,10 @@ export interface GameState {
   victory: boolean;
   /** Time left during which enemies cannot hit the player. An unfinished trail is never shielded. */
   playerShieldSeconds: number;
+  /** Seconds of play in the current round. The renderer uses it to blink the Hero in the Empty area. */
+  playSeconds: number;
+  /** Latest capture gain, or null when nothing is being shown. */
+  capturePopup: CapturePopup | null;
   grid: Cell[][];
   /** Increments whenever a grid cell changes, so the renderer can skip unchanged frames. */
   gridRevision: number;
@@ -127,6 +144,11 @@ export interface GameState {
   dirtyCells: number[];
   /** Number of Trail cells currently on the field. */
   trailCount: number;
+  /**
+   * Direction the Hero was moving when each cell became Trail.
+   * 0 means the cell is not trail. Used so reversing erases the trail and a side hit costs a life.
+   */
+  trailDirections: Uint8Array;
   player: PlayerState;
   enemies: EnemyState[];
   paused: boolean;

@@ -1,6 +1,6 @@
 import { FIRST_LEVEL, LAST_LEVEL } from './levels';
 import type { BackgroundId, Direction, GameState } from './types';
-import { Cell, ENEMY_RADIUS, PLAYER_VISUAL_RADIUS } from './types';
+import { CAPTURE_POPUP_SECONDS, Cell, ENEMY_RADIUS, PLAYER_VISUAL_RADIUS } from './types';
 import type { Translator } from '../i18n';
 
 const HUD_HEIGHT = 90;
@@ -15,9 +15,12 @@ const COLOR_HUD = '#d7e0f2';
 const COLOR_HUD_MUTED = '#93a0b8';
 const COLOR_TERRITORY_EDGE = '#ffffff';
 
-/** The diamond blinks between full and dimmed while the player is protected. */
-const SHIELD_BLINKS_PER_SECOND = 5;
-const SHIELD_DIM_ALPHA = 0.3;
+/** The diamond blinks between full and dimmed while protected, and while it is in the Empty area. */
+const HERO_BLINKS_PER_SECOND = 5;
+const HERO_DIM_ALPHA = 0.3;
+/** The gain zooms in during the first part of its life, then fades out. */
+const POPUP_ZOOM_SECONDS = 0.28;
+const POPUP_FADE_START = 0.4;
 
 export interface Renderer {
   resize: (cssWidth: number, cssHeight: number, devicePixelRatio: number) => void;
@@ -77,6 +80,7 @@ export function createRenderer(canvas: HTMLCanvasElement, backgroundUrl: string 
           t('adventure.nextLevel', { level: state.currentLevel + 1 }),
         );
       }
+      if (!state.menuPanelOpen) drawCapturePopup(context, t, state, layout);
     },
   };
 }
@@ -196,9 +200,15 @@ function drawField(context: CanvasRenderingContext2D, state: GameState, layout: 
   const playerCenter = playerDrawCenter(state, blend);
   const playerRadius = Math.max(5, cellSize * PLAYER_VISUAL_RADIUS);
   // Pausing freezes the blink, so the diamond stays solid then.
+  // Protection blink follows the shield countdown, so every respawn starts the same pattern.
+  // Empty-area blink uses round time, because the shield is already at 0 then.
+  const inEmpty = (state.grid[state.player.y]?.[state.player.x] ?? Cell.Captured) === Cell.Empty;
+  const shielded = state.playerShieldSeconds > 0;
+  const blinking = shielded || inEmpty;
+  const blinkClock = shielded ? state.playerShieldSeconds : state.playSeconds;
   const dimmed =
-    !state.paused && Math.floor(state.playerShieldSeconds * SHIELD_BLINKS_PER_SECOND * 2) % 2 === 1;
-  context.globalAlpha = dimmed ? SHIELD_DIM_ALPHA : 1;
+    blinking && !state.paused && Math.floor(blinkClock * HERO_BLINKS_PER_SECOND * 2) % 2 === 1;
+  context.globalAlpha = dimmed ? HERO_DIM_ALPHA : 1;
   drawDiamond(
     context,
     originX + playerCenter.x * cellSize,
@@ -221,6 +231,48 @@ function drawField(context: CanvasRenderingContext2D, state: GameState, layout: 
     );
     context.fill();
   }
+}
+
+function drawCapturePopup(
+  context: CanvasRenderingContext2D,
+  t: Translator,
+  state: GameState,
+  layout: FieldLayout,
+): void {
+  const popup = state.capturePopup;
+  if (!popup) return;
+
+  const zoom = Math.min(1, popup.ageSeconds / POPUP_ZOOM_SECONDS);
+  const eased = 1 - (1 - zoom) ** 3;
+  const scale = 0.35 + 0.65 * eased;
+  const life = popup.ageSeconds / CAPTURE_POPUP_SECONDS;
+  const alpha = life <= POPUP_FADE_START ? 1 : Math.max(0, 1 - (life - POPUP_FADE_START) / (1 - POPUP_FADE_START));
+  if (alpha <= 0) return;
+
+  const text = t('hud.captureGain', { percent: formatGain(popup.incrementPercent) });
+  const x = layout.originX + popup.x * layout.cellSize;
+  const y = layout.originY + popup.y * layout.cellSize;
+
+  context.save();
+  context.globalAlpha = alpha;
+  context.translate(x, y);
+  context.scale(scale, scale);
+  context.textAlign = 'center';
+  context.textBaseline = 'middle';
+  context.font = '700 28px system-ui, sans-serif';
+  context.lineWidth = 4;
+  context.strokeStyle = 'rgba(8, 10, 16, 0.85)';
+  context.strokeText(text, 0, 0);
+  context.fillStyle = COLOR_TRAIL;
+  context.fillText(text, 0, 0);
+  context.restore();
+}
+
+/** One decimal, or two when one decimal would hide a gain smaller than 0.1. */
+function formatGain(percent: number): string {
+  const oneDecimal = Math.round(percent * 10) / 10;
+  if (oneDecimal > 0) return oneDecimal.toFixed(1);
+  return percent.toFixed(2);
 }
 
 /** White one-pixel edges wherever Captured territory, including the initial border, meets Empty. */
@@ -361,6 +413,15 @@ function drawDiamond(context: CanvasRenderingContext2D, cx: number, cy: number, 
   context.lineTo(cx - radius, cy);
   context.closePath();
   context.fill();
+}
+
+function removeTrailCell(x: number, y: number): void {
+  for (let index = 0; index < trailCells.length; index += 2) {
+    if (trailCells[index] === x && trailCells[index + 1] === y) {
+      trailCells.splice(index, 2);
+      return;
+    }
+  }
 }
 
 function drawMenuPanel(
@@ -583,10 +644,12 @@ function syncFieldCache(state: GameState, columns: number, rows: number): void {
       const x = packed % columns;
       const y = Math.floor(packed / columns);
       const cell = state.grid[y]?.[x] ?? Cell.Empty;
-      if (lastCells[packed] === cell) continue;
+      const previous = lastCells[packed] ?? Cell.Empty;
+      if (previous === cell) continue;
       fieldWords[packed] = pixelForCell(cell, packed);
       lastCells[packed] = cell;
       markDirty(x, y);
+      if (previous === Cell.Trail && cell !== Cell.Trail) removeTrailCell(x, y);
       if (cell === Cell.Trail) trailCells.push(x, y);
     }
   }

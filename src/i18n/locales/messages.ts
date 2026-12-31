@@ -15,6 +15,7 @@ export interface Messages {
     statusPaused: string;
     statusGameOver: string;
     captured: string;
+    captureGain: string;
     lives: string;
     controls: string;
     enemyControls: string;

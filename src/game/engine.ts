@@ -24,6 +24,7 @@ import {
   ENEMY_SPEED_Y,
   GRID_COLUMNS,
   GRID_ROWS,
+  CAPTURE_POPUP_SECONDS,
   LEVEL_COMPLETE_SECONDS,
   PLAYER_CELLS_PER_SECOND,
   PLAYER_SHIELD_SECONDS,
@@ -103,9 +104,12 @@ function createRound(
     levelCompleteSeconds: 0,
     victory: false,
     playerShieldSeconds: PLAYER_SHIELD_SECONDS,
+    playSeconds: 0,
+    capturePopup: null,
     grid,
     dirtyCells: [],
     trailCount: 0,
+    trailDirections: new Uint8Array(GRID_COLUMNS * GRID_ROWS),
     lives: STARTING_LIVES,
     capturedPercent: interiorCapturedPercent(grid),
     gameOver: false,
@@ -148,12 +152,15 @@ export function advanceGame(
   if (state.paused || state.gameOver || state.victory) return;
   const step = clampDelta(dt);
   if (state.levelCompleteSeconds > 0) {
+    ageCapturePopup(state, step);
     state.levelCompleteSeconds = Math.max(0, state.levelCompleteSeconds - step);
     if (state.levelCompleteSeconds === 0) startRound(state, state.currentLevel + 1, random);
     return;
   }
 
+  state.playSeconds += step;
   state.playerShieldSeconds = Math.max(0, state.playerShieldSeconds - step);
+  ageCapturePopup(state, step);
   if (detectHit(state)) {
     applyHit(state);
     return;
@@ -384,11 +391,79 @@ function createEnemy(
   };
 }
 
-function markTrailCell(state: GameState, x: number, y: number): void {
+function isReverseTrailStep(state: GameState, x: number, y: number, direction: Direction): boolean {
   const columns = state.grid[0]?.length ?? 0;
+  const drawn = decodeDirection(state.trailDirections[y * columns + x] ?? 0);
+  return drawn !== null && direction === oppositeDirection(drawn);
+}
+
+function oppositeDirection(direction: Direction): Direction {
+  switch (direction) {
+    case 'up':
+      return 'down';
+    case 'down':
+      return 'up';
+    case 'left':
+      return 'right';
+    case 'right':
+      return 'left';
+    default:
+      return unexpectedDirection(direction);
+  }
+}
+
+function unexpectedDirection(direction: never): Direction {
+  throw new Error(`Unknown direction: ${String(direction)}`);
+}
+
+/** Steps back onto the trail and clears that cell, so the Hero can retrace without dying. */
+function eraseTrailStep(state: GameState, x: number, y: number): void {
+  const columns = state.grid[0]?.length ?? 0;
+  setCell(state.grid, x, y, Cell.Empty);
+  state.trailDirections[y * columns + x] = 0;
+  state.dirtyCells.push(y * columns + x);
+  state.trailCount = Math.max(0, state.trailCount - 1);
+  state.gridRevision += 1;
+  state.player.x = x;
+  state.player.y = y;
+}
+
+function markTrailCell(state: GameState, x: number, y: number, direction: Direction): void {
+  const columns = state.grid[0]?.length ?? 0;
+  state.trailDirections[y * columns + x] = encodeDirection(direction);
   state.dirtyCells.push(y * columns + x);
   state.trailCount += 1;
   state.gridRevision += 1;
+}
+
+function encodeDirection(direction: Direction): number {
+  switch (direction) {
+    case 'up':
+      return 1;
+    case 'down':
+      return 2;
+    case 'left':
+      return 3;
+    case 'right':
+      return 4;
+    default:
+      throw new Error(`Unknown direction: ${String(direction)}`);
+  }
+}
+
+function decodeDirection(code: number): Direction | null {
+  switch (code) {
+    case 1:
+      return 'up';
+    case 2:
+      return 'down';
+    case 3:
+      return 'left';
+    case 4:
+      return 'right';
+    default:
+      return null;
+  }
 }
 
 function captureRenderPose(state: GameState): void {
@@ -483,6 +558,11 @@ function movePlayer(state: GameState, direction: Direction): boolean {
 
   const destination = getCell(state.grid, next.x, next.y);
   if (destination === Cell.Trail) {
+    // Reversing along the trail rubs that cell out. Hitting it from the side still costs a life.
+    if (isReverseTrailStep(state, next.x, next.y, direction)) {
+      eraseTrailStep(state, next.x, next.y);
+      return true;
+    }
     applyHit(state);
     return false;
   }
@@ -490,7 +570,7 @@ function movePlayer(state: GameState, direction: Direction): boolean {
   const current = getCell(state.grid, state.player.x, state.player.y);
   if (current === Cell.Empty) {
     setCell(state.grid, state.player.x, state.player.y, Cell.Trail);
-    markTrailCell(state, state.player.x, state.player.y);
+    markTrailCell(state, state.player.x, state.player.y, direction);
   }
 
   state.player.x = next.x;
@@ -508,23 +588,82 @@ function movePlayer(state: GameState, direction: Direction): boolean {
 }
 
 function closeTrail(state: GameState): void {
-  convertTrailToCaptured(state.grid);
+  state.trailDirections.fill(0);
+  const before = state.capturedPercent;
+  const columns = state.grid[0]?.length ?? 0;
+  const claimed: number[] = [];
+  const visit = (x: number, y: number): void => {
+    claimed.push(y * columns + x);
+  };
+  convertTrailToCaptured(state.grid, visit);
   const seeds = state.enemies
     .filter((enemy) => enemy.kind === 'empty')
     .flatMap((enemy) => seedCellsForEnemy(state.grid, enemy.x, enemy.y));
-  captureFromSeeds(state.grid, seeds);
+  captureFromSeeds(state.grid, seeds, visit);
   state.capturedPercent = interiorCapturedPercent(state.grid);
   state.trailCount = 0;
   state.gridRevision += 1;
   state.outlineRevision += 1;
+  const increment = state.capturedPercent - before;
+  if (increment > 0 && claimed.length > 0) {
+    const center = centerOfClaim(claimed, columns);
+    state.capturePopup = {
+      incrementPercent: increment,
+      x: center.x,
+      y: center.y,
+      ageSeconds: 0,
+    };
+  }
   if (state.targetCapturePct !== null && state.capturedPercent >= state.targetCapturePct) {
     if (state.currentLevel < LAST_LEVEL) state.levelCompleteSeconds = LEVEL_COMPLETE_SECONDS;
     else state.victory = true;
   }
 }
 
+function ageCapturePopup(state: GameState, step: number): void {
+  const popup = state.capturePopup;
+  if (!popup) return;
+  popup.ageSeconds += step;
+  if (popup.ageSeconds >= CAPTURE_POPUP_SECONDS) state.capturePopup = null;
+}
+
+/**
+ * Center of the newly captured cells.
+ * A bent region can put the average outside the claim, so the nearest claimed cell is used then.
+ */
+function centerOfClaim(claimed: number[], columns: number): { x: number; y: number } {
+  let sumX = 0;
+  let sumY = 0;
+  for (const packed of claimed) {
+    sumX += packed % columns;
+    sumY += Math.floor(packed / columns);
+  }
+  const meanX = sumX / claimed.length;
+  const meanY = sumY / claimed.length;
+  const cellX = Math.floor(meanX);
+  const cellY = Math.floor(meanY);
+  if (claimed.includes(cellY * columns + cellX)) {
+    return { x: meanX + 0.5, y: meanY + 0.5 };
+  }
+
+  let best = claimed[0] ?? 0;
+  let bestDistance = Number.POSITIVE_INFINITY;
+  for (const packed of claimed) {
+    const dx = (packed % columns) - meanX;
+    const dy = Math.floor(packed / columns) - meanY;
+    const distance = dx * dx + dy * dy;
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      best = packed;
+    }
+  }
+  return { x: (best % columns) + 0.5, y: Math.floor(best / columns) + 0.5 };
+}
+
 function applyHit(state: GameState): void {
   clearTrail(state.grid);
+  state.trailDirections.fill(0);
+  state.capturePopup = null;
   state.trailCount = 0;
   state.gridRevision += 1;
   state.outlineRevision += 1;
@@ -551,7 +690,10 @@ function detectHit(state: GameState): boolean {
 function enemyHitsPlayer(state: GameState): boolean {
   const { player } = state;
   const reach = ENEMY_RADIUS + PLAYER_VISUAL_RADIUS;
+  // On Captured land the diamond can overhang into Empty. Empty enemies still cannot take a life there.
+  const safeFromEmpty = getCell(state.grid, player.x, player.y) === Cell.Captured;
   return state.enemies.some((enemy) => {
+    if (safeFromEmpty && enemy.kind === 'empty') return false;
     const dx = enemy.x - (player.x + 0.5);
     const dy = enemy.y - (player.y + 0.5);
     return dx * dx + dy * dy <= reach * reach;
